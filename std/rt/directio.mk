@@ -48,6 +48,10 @@ export struct HandleRec {
     /// send a FIN and end in TIME_WAIT on both targets (measured on
     /// Windows by the RT-Os-Inherit block's connections).
     export abort: bool
+    /// Windows socket set to zero send buffer (SO_SNDBUF=0): non-overlapped
+    /// WSASend blocks synchronously on AFD zero-copy sockets, so send fast paths
+    /// bypass it and route through overlapped PortTransfer.
+    export no_sendbuf: bool
     /// An attached file's stream position, the offset a read or write at pos
     /// -1 uses and then advances (std.task NativeRead); a KindProcess
     /// record's exit code; an inherited socket's shared port.
@@ -107,7 +111,7 @@ export NewHandle(os: uint, async: bool): uint {
     unsafe "p is a fresh block of HandleRec's size" {
         r := raw.PtrCast[u8, HandleRec](p)
         raw.Write(r, HandleRec(os: os, kind: sys.HandleKind(os), console: sys.IsConsole(os), async: async,
-            carry: sys.NewCarry(), family: 0, released: false, abort: false, pos: 0,
+            carry: sys.NewCarry(), family: 0, released: false, abort: false, no_sendbuf: false, pos: 0,
             wake: raw.Atomic[u32].New(0), shut: 0, parked: raw.Null[Parked](), dir: raw.Null[u8](), peer: NoPeer))
         return raw.Addr(p)
     }
@@ -163,7 +167,7 @@ DirHandleWith(os: uint, blk: *u8): uint {
     unsafe "p is a fresh block of HandleRec's size; blk of DirBlockBytes" {
         r := raw.PtrCast[u8, HandleRec](p)
         raw.Write(r, HandleRec(os: os, kind: KindDir, console: false, async: false, carry: sys.NewCarry(),
-            family: 0, released: false, abort: false, pos: 0,
+            family: 0, released: false, abort: false, no_sendbuf: false, pos: 0,
             wake: raw.Atomic[u32].New(0), shut: 0, parked: raw.Null[Parked](), dir: blk, peer: NoPeer))
         return raw.Addr(p)
     }
@@ -219,7 +223,7 @@ export NewSocketHandle(os: uint, family: u16): uint {
     unsafe "p is a fresh block of HandleRec's size" {
         r := raw.PtrCast[u8, HandleRec](p)
         raw.Write(r, HandleRec(os: os, kind: KindSocket, console: false, async: true, carry: sys.NewCarry(),
-            family: family, released: false, abort: false, pos: 0,
+            family: family, released: false, abort: false, no_sendbuf: false, pos: 0,
             wake: raw.Atomic[u32].New(0), shut: 0, parked: raw.Null[Parked](), dir: raw.Null[u8](), peer: NoPeer))
         return raw.Addr(p)
     }
@@ -247,7 +251,7 @@ export NewWatchHandle(state: uint, wait_h: uint): uint {
     unsafe "p is a fresh block of HandleRec's size" {
         r := raw.PtrCast[u8, HandleRec](p)
         raw.Write(r, HandleRec(os: state, kind: KindWatch, console: false, async: false, carry: sys.NewCarry(),
-            family: 0, released: false, abort: false, pos: Trunc[i64](wait_h),
+            family: 0, released: false, abort: false, no_sendbuf: false, pos: Trunc[i64](wait_h),
             wake: raw.Atomic[u32].New(0), shut: 0, parked: raw.Null[Parked](), dir: raw.Null[u8](), peer: NoPeer))
         return raw.Addr(p)
     }
@@ -269,7 +273,7 @@ export NewPipeHandle(os: uint): uint {
     unsafe "p is a fresh block of HandleRec's size" {
         r := raw.PtrCast[u8, HandleRec](p)
         raw.Write(r, HandleRec(os: os, kind: KindPipe, console: false, async: true, carry: sys.NewCarry(),
-            family: 0, released: false, abort: false, pos: 0,
+            family: 0, released: false, abort: false, no_sendbuf: false, pos: 0,
             wake: raw.Atomic[u32].New(0), shut: 0, parked: raw.Null[Parked](), dir: raw.Null[u8](), peer: NoPeer))
         return raw.Addr(p)
     }
@@ -290,7 +294,7 @@ export NewProcHandle(os: uint): uint {
     unsafe "p is a fresh block of HandleRec's size" {
         r := raw.PtrCast[u8, HandleRec](p)
         raw.Write(r, HandleRec(os: os, kind: KindProcess, console: false, async: true, carry: sys.NewCarry(),
-            family: 0, released: false, abort: false, pos: 0,
+            family: 0, released: false, abort: false, no_sendbuf: false, pos: 0,
             wake: raw.Atomic[u32].New(0), shut: 0, parked: raw.Null[Parked](), dir: raw.Null[u8](), peer: NoPeer))
         return raw.Addr(p)
     }

@@ -47,7 +47,7 @@ var Hr: HrState = HrState(page: raw.Atomic[u64].New(0), made: raw.Atomic[u64].Ne
 
 /// TimerHandles is how many handles the high-resolution timer slots hold:
 /// two for each slot made (its timer and its wait completion packet), kept
-/// until the process exits, at most 2 * HrSlots (128). A slot is made when a
+/// until the process exits, at most 2 * HrSlots (252). A slot is made when a
 /// timed wait finds every made one busy, dirty or retired, so the count
 /// follows the most timed waits at once, not the number of waits. For leak
 /// tests (task.KeptHandles).
@@ -70,7 +70,7 @@ const HrCreate: int = 0
 const HrAssociate: int = 8
 const HrCancel: int = 16
 const HrBase: int = 64
-const HrSlots: int = 64
+const HrSlots: int = 126
 const HrSlotBytes: int = 32
 
 // HrKey is the completion key of a timer's packet (it has no OVERLAPPED).

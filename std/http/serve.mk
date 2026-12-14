@@ -303,10 +303,11 @@ Conn[C: Share](conn: net.Stream, heap: &Heap, io: Io, limit: int, c: &C, handle:
                 return
             }
         }
-        // The body is read into a buffer that grows as its bytes arrive
-        // (GrowFor: BodyStep, then doubling up to what is still to come),
-        // so a declared length or chunk size commits no memory before its
-        // bytes do.
+        // A chunked body is read into a buffer that grows as its bytes arrive
+        // (GrowFor: BodyStep, then doubling up to what is still to come), so
+        // a chunk size commits no memory before its bytes do; a valid
+        // Content-Length body (already checked <= limit - used) pre-sizes
+        // its buffer to length.
         var body := arena.Slice[u8](0) else {
             ErrorReply(&conn, io, mut wb, &arena, 500)
             return
@@ -339,9 +340,7 @@ Conn[C: Share](conn: net.Stream, heap: &Heap, io: Io, limit: int, c: &C, handle:
                             break
                         }
                     }
-                    for x in 0..k {
-                        body[bn + x] = rb[s + x]
-                    }
+                    (mut body[bn..bn + k]).CopyFrom(rb[s..s + k])
                     bn += k
                     s += k
                     st.size -= k
@@ -370,9 +369,9 @@ Conn[C: Share](conn: net.Stream, heap: &Heap, io: Io, limit: int, c: &C, handle:
             }
         } else {
             for bn < length {
-                if s == e && bn == body.Len() {
-                    // No room and nothing buffered: read into rb, so the
-                    // arena grows only for bytes that came.
+                if s == e && body.Len() == 0 {
+                    // Read first body bytes into rb so a declared Content-Length
+                    // commits no arena memory before its bytes arrive.
                     s = 0
                     e = 0
                     top := if length - bn > HeadBuf { HeadBuf } else { length - bn }
@@ -384,23 +383,21 @@ Conn[C: Share](conn: net.Stream, heap: &Heap, io: Io, limit: int, c: &C, handle:
                     }
                     e = n
                 }
-                if bn == body.Len() {
-                    body = GrowFor(&arena, body[0..bn], length - bn) else {
+                if body.Len() == 0 {
+                    body = arena.BytesUninit(length) else {
                         ErrorReply(&conn, io, mut wb, &arena, 500)
                         return
                     }
                 }
                 if s < e {
                     // The bytes after the head that the buffer holds.
-                    k := if e - s > body.Len() - bn { body.Len() - bn } else { e - s }
-                    for x in 0..k {
-                        body[bn + x] = rb[s + x]
-                    }
+                    k := if e - s > length - bn { length - bn } else { e - s }
+                    (mut body[bn..bn + k]).CopyFrom(rb[s..s + k])
                     s += k
                     bn += k
                     continue
                 }
-                n := conn.Read(io, mut body[bn..body.Len()]) else {
+                n := conn.Read(io, mut body[bn..length]) else {
                     return
                 }
                 if n == 0 {

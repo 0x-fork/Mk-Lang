@@ -122,6 +122,30 @@ FreeExtraSlots(a: &Alloc, slab: *SlotSlab) {
     }
 }
 
+// AllocLineBuf allocates an uninitialized LineBuf-byte read buffer in a,
+// avoiding zero-filling and copying 8 KiB per HTTP/1.1 exchange.
+AllocLineBuf(a: &Arena): OutOfMemory!*u8 {
+    b := core.AllocBytes(a.Alloc(), LineBuf, 1)
+    if raw.IsNull(b) {
+        fail OutOfMemory
+    }
+    return b
+}
+
+// LineRb views a Line's arena-backed LineBuf read buffer.
+LineRb(p: *u8): []u8 {
+    unsafe "p was allocated by AllocLineBuf in the Line's own arena and lives while the Line is locked" {
+        return raw.Slice(p, LineBuf)
+    }
+}
+
+// LineRbMut mutably views a Line's arena-backed LineBuf read buffer.
+LineRbMut(p: *u8): mut []u8 {
+    unsafe "p was allocated by AllocLineBuf in the Line's own arena and the Line's Mutex guarantees exclusive access" {
+        return raw.SliceMut(p, LineBuf)
+    }
+}
+
 // PutLine moves m into fresh memory of a, as Arena.Put does, and returns a
 // shared reference to it. Arena.Put refuses a linear value, which the arena
 // would free unconsumed, and a Line is linear for its connection. Here

@@ -73,6 +73,21 @@ NativeCall(io: Io, a: *core.IoCallArgs): core.IoResult {
         if route == core.IoRouteSendV {
             // A vectored socket write on the poller (sys.OpSendV): p holds
             // pn (base, len) u64 pairs live in the caller's frame until return.
+            if Target.os == Os.Linux && sys.SkipSockets() &&
+                ((*a).h == 0 || !(*rt.Rec((*a).h)).no_sendbuf) {
+                if Stop(io) {
+                    return ErrOf(core.SysErr.Canceled)
+                }
+                res := sys.SocketSendVNow((*a).os, (*a).p, (*a).pn)
+                if res.err != core.SysErr.None {
+                    CoopCheckFromTask()
+                    return rt.IoOf(res)
+                }
+                if res.value >= 0 {
+                    CoopCheckFromTask()
+                    return NoErr(res.value)
+                }
+            }
             var v := sys.NewOp(sys.OpSendV, (*a).os)
             v.buf = (*a).p
             v.len = (*a).pn

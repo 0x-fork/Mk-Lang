@@ -59,7 +59,8 @@ struct UringRing {
     cq_tail_p: *u8
     cqes: *u8
     sqes: *u8
-    pad0: [10]u32
+    sq_gen: raw.Atomic[u32]
+    pad0: [9]u32
     sq_lock: raw.Atomic[u32]
     pad_sq: [15]u32
     cq_lock: raw.Atomic[u32]

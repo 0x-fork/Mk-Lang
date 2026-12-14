@@ -58,6 +58,13 @@ LineWrite(m: &Mutex[Line], io: Io, head: str, body: []u8, st: mut Stream): Error
 // WriteOn writes head and body on c through one buffered Writer, then
 // st's body when it has one.
 WriteOn(c: &net.Conn, io: Io, head: str, body: []u8, st: mut Stream): Error!void {
+    if body.Len() == 0 && st.r.IsNone() {
+        c.WriteAll(io, head.AsBytes()) else {
+            try CancelCheck(io)
+            fail WriteError
+        }
+        return
+    }
     var wb: [4096]u8 = [0; 4096]
     var w := c.Writer(io, mut wb)
     WriteAllOf(mut w, head, body) else {
@@ -77,7 +84,7 @@ WriteAllOf(w: mut Writer, head: str, body: []u8): WriteError!void {
 
 // LineRecv reads into l.rb[l.e..]; 0 at the connection's end.
 LineRecv(l: mut Line, io: Io): Error!int {
-    return try LineConnReadFrom(&l.slot, &l.conn, mut l.fresh, io, mut l.rb[l.e..LineBuf])
+    return try LineConnReadFrom(&l.slot, &l.conn, mut l.fresh, io, mut LineRbMut(l.rb_ptr)[l.e..LineBuf])
 }
 
 // ReadReplyHead reads one head from the Line, up to and with its CRLF CRLF,
@@ -89,7 +96,7 @@ LineRecv(l: mut Line, io: Io): Error!int {
 ReadReplyHead(a: &Arena, io: Io, l: mut Line, limit: int, base: int): Error!Raw from a {
     var p := HeadPos(s: l.s, scan: l.s, skipped: 0, hend: -1, bad: -1)
     for {
-        p = HeadScan(&l.rb, p, l.e)
+        p = HeadScan(LineRb(l.rb_ptr), p, l.e)
         if p.bad >= 0 {
             fail BadRequest(offset: base + p.bad)
         }
@@ -101,8 +108,9 @@ ReadReplyHead(a: &Arena, io: Io, l: mut Line, limit: int, base: int): Error!Raw 
         }
         if p.s > 0 {
             k := l.e - p.s
+            rb := LineRbMut(l.rb_ptr)
             for x in 0..k {
-                l.rb[x] = l.rb[p.s + x]
+                rb[x] = rb[p.s + x]
             }
             p.scan -= p.s
             p.s = 0
@@ -125,7 +133,7 @@ ReadReplyHead(a: &Arena, io: Io, l: mut Line, limit: int, base: int): Error!Raw 
         fail TooLarge
     }
     hb := try a.Slice[u8](p.hend - p.s)
-    (mut hb[..]).CopyFrom(l.rb[p.s..p.hend])
+    (mut hb[..]).CopyFrom(LineRb(l.rb_ptr)[p.s..p.hend])
     l.s = p.hend
     text := rt.StrFrom(hb[..]) else {
         fail BadRequest(offset: base + p.skipped + Utf8Bad(hb[..]))
@@ -139,7 +147,7 @@ ReadReplyHead(a: &Arena, io: Io, l: mut Line, limit: int, base: int): Error!Raw 
 // the head, fewer than the last read, go back to the Line's buffer.
 ReadBigHead(a: &Arena, io: Io, l: mut Line, p0: HeadPos, limit: int, base: int): Error!Raw from a {
     var bb := try a.Slice[u8](LineBuf * 2)
-    (mut bb[0..l.e]).CopyFrom(l.rb[0..l.e])
+    (mut bb[0..l.e]).CopyFrom(LineRb(l.rb_ptr)[0..l.e])
     var be := l.e
     var q := HeadPos(s: 0, scan: p0.scan, skipped: p0.skipped, hend: -1, bad: -1)
     for {
@@ -166,7 +174,7 @@ ReadBigHead(a: &Arena, io: Io, l: mut Line, p0: HeadPos, limit: int, base: int):
         fail TooLarge
     }
     rest := be - q.hend
-    (mut l.rb[0..rest]).CopyFrom(bb[q.hend..be])
+    (mut LineRbMut(l.rb_ptr)[0..rest]).CopyFrom(bb[q.hend..be])
     l.s = 0
     l.e = rest
     text := rt.StrFrom(bb[0..q.hend]) else {

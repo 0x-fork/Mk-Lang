@@ -361,10 +361,6 @@ Enqueue(j: *PoolJob): bool {
         }
         (*st).ptail = j
         (*st).pqueued += 1
-        // Edge: none; a hint for spinning pool threads (PoolSpin), stored
-        // under plock with every change of pqueued; the semaphore stays the
-        // only claim on a job.
-        (*st).pqueued_n.Store((*st).pqueued)
         // A thread is started when the queued jobs outnumber the threads
         // waiting for one; pthreads is raised under the lock, so two
         // enqueuers never start one thread each for one waiting job.
@@ -390,8 +386,22 @@ Enqueue(j: *PoolJob): bool {
             slot = PoolSlotTake(st)
             (*st).pthr[slot] = 0
         }
-        rt.Unlock(&(*st).plock)
-        sys.SemPost(&(*st).psem, 1)
+        // Release plock before SemPost when no pool thread is spinning so a
+        // woken worker on SemWait does not immediately spin/yield on plock.
+        // When a thread is spinning, post before publishing pqueued_n so the
+        // spinner sees the semaphore count already posted and skips SemSleep.
+        // Edge: none; pspinning/pqueued_n are hints only (SemPost/SemWait own the claim).
+        if !(*st).spin || (*st).pspinning.Load() == 0 {
+            // Edge: none; PoolSpin hint updated under plock.
+            (*st).pqueued_n.Store((*st).pqueued)
+            rt.Unlock(&(*st).plock)
+            sys.SemPost(&(*st).psem, 1)
+        } else {
+            sys.SemPost(&(*st).psem, 1)
+            // Edge: none; PoolSpin hint updated under plock after SemPost.
+            (*st).pqueued_n.Store((*st).pqueued)
+            rt.Unlock(&(*st).plock)
+        }
         if start {
             PoolGateHold()
             var started := false
@@ -679,7 +689,7 @@ Unlink(st: *TaskState, j: *PoolJob) {
 // takes a quick job's successor without a futex sleep or a wake; the bound
 // is Go's spinning-M budget in spirit (an idle M spins briefly before it
 // parks, runtime.findRunnable), sized to the measured round trip.
-const PoolSpinNs: i64 = 50_000
+const PoolSpinNs: i64 = 8_000
 // After a wait job (a pipe, a terminal, a pty end: its successor often waits
 // on another process), a pool thread's spin is adaptive (WaitSpin): after
 // WaitSpinMisses spins in a row that found no job, it spins only every
@@ -694,12 +704,48 @@ const WaitSpinProbe: u32 = 16
 // PoolSpinCheck is how many loads of the hint the spin makes between two
 // clock reads (Now is a system call on Linux, clock.mk).
 const PoolSpinCheck: int = 64
+// PoolMaxSpinners caps concurrent spinning pool threads (min(ncarriers, 1)).
+const PoolMaxSpinners: u32 = 1
+
+// PoolSpinCap returns the bounded number of concurrent pool spinners:
+// min(ncarriers, PoolMaxSpinners), at least 1.
+PoolSpinCap(st: *TaskState): u32 {
+    unsafe "the TaskState page Start mapped, which lives until exit" {
+        // Edge: none; bounded spinner cap derived from carrier count.
+        nc := (*st).ncarriers.Load()
+        if nc == 0 {
+            return 1
+        }
+        return if nc < PoolMaxSpinners { nc } else { PoolMaxSpinners }
+    }
+}
+
+// PoolSpinEnter claims a spinner slot in pspinning up to PoolSpinCap(st).
+PoolSpinEnter(st: *TaskState): bool {
+    unsafe "the TaskState page Start mapped, which lives until exit" {
+        if !(*st).spin {
+            return false
+        }
+        cap := PoolSpinCap(st)
+        for {
+            // Edge: none; pspinning only bounds concurrent spinners (PoolSpin
+            // claims nothing).
+            cur := (*st).pspinning.Load()
+            if cur >= cap {
+                return false
+            }
+            if (*st).pspinning.Cas(cur, cur + 1) {
+                return true
+            }
+        }
+    }
+}
 
 // PoolSpin is an idle pool thread's bounded spin before SemWait: it returns
-// when the queue hint shows a job, or after PoolSpinNs. One pool thread
-// spins at a time (pspinning, PoolMain): a second spinner would take no job
-// the first does not see as soon, and each would burn its CPU for
-// PoolSpinNs that the carriers and the jobs need. Each load that finds no
+// when the queue hint shows a job, or after PoolSpinNs. Up to PoolSpinCap(st)
+// pool threads spin concurrently (pspinning, PoolMain): on multi-core hosts,
+// concurrent short blocking calls otherwise force extra threads to sleep
+// between bursts. Each load that finds no
 // job is followed by the spin-wait hint (atomic.Pause), as in core's
 // SpinMut, so the spin leaves a sibling hardware thread its share and
 // reads the clock less often for the same bound. It claims nothing
@@ -808,13 +854,14 @@ PoolMain(arg: *u8) {
         var ws := WaitSpin(misses: 0, skipped: 0)
         var after_wait := false
         for {
-            // Edge: none needed; the flag only picks one spinner (PoolSpin
-            // claims nothing), and a thread that misses it sleeps at once.
-            if WaitSpinGo(mut ws, after_wait) && (*st).pspinning.Cas(0, 1) {
+            // Edge: none needed; the counter caps concurrent spinners
+            // (PoolSpin claims nothing), and excess threads sleep at once.
+            if WaitSpinGo(mut ws, after_wait) && PoolSpinEnter(st) {
                 PoolSpinCount(st, 1)
                 hit := PoolSpin(st)
                 PoolSpinCount(st, 0xFFFF_FFFF)
-                (*st).pspinning.Store(0)
+                // Edge: none needed; release the spinner slot claimed above.
+                _ = (*st).pspinning.Add(0xFFFF_FFFF)
                 if after_wait {
                     WaitSpinSaw(mut ws, hit)
                 }

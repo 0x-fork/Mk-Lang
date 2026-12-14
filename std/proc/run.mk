@@ -272,10 +272,11 @@ Joined(a: &Arena, st: &Out): OutOfMemory![]u8 from a {
 /// gets this process's environment and working directory. Once the child
 /// has exited, returns
 /// its exit code and everything it wrote to standard output and standard
-/// error. args[0] is a path, or a name searched in PATH. An empty input
+/// error. args[0] is a path, or a name searched in PATH; an empty args[0]
+/// runs this program's own executable again, as Spawn does. An empty input
 /// gives the child the null device as standard input.
 ///
-/// Errors: NotFound for an empty args or args[0]; TooLarge when the output
+/// Errors: NotFound for an empty args; TooLarge when the output
 /// passes limit bytes, both streams together, which kills the child at
 /// once; otherwise Spawn's errors and the OS's. A negative limit panics
 /// (code 8). On Canceled, TooLarge or any other failure after the start,
@@ -292,7 +293,7 @@ export Run(a: &Arena, io: Io, args: []str, input: []u8, limit: int): Error!Outpu
     if limit < 0 {
         raw.Fail(8, "proc.Run: limit is negative")
     }
-    if args.Len() == 0 || args[0].Len() == 0 {
+    if args.Len() == 0 {
         fail NotFound
     }
     var cmd := DefaultCommand

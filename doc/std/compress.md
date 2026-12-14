@@ -33,7 +33,7 @@ import std.compress
 | Checksum zlib data | `Adler32`, or `Adler32State` piece by piece |
 | Decode an HTTP body | `GzipContent`, `DeflateContent`, `ZstdContent`, `BrotliContent` |
 
-For DEFLATE, `Encoder.New` takes a level, where level 0 means stored blocks only and every other level compresses as `Deflate` does. No block is larger than its stored form, so `Deflate` of `n` bytes writes at most `n + n / 2048 + 64` bytes; `Gzip` adds 18 bytes of header and trailer, `Zlib` 6. For Zstandard and Brotli, `ZstdCompressLevel` / `ZstdEncoder.New` (levels 0..3, default 3) and `BrotliCompressLevel` / `BrotliEncoder.New` (levels 0..4, default 4) fall back cleanly to raw or uncompressed blocks when input is incompressible.
+For DEFLATE, `Encoder.New` takes a level, where level 0 means stored blocks only and every other level compresses as `Deflate` does. No block is larger than its stored form, so `Deflate` of `n` bytes writes at most `n + n / 2048 + 64` bytes; `Gzip` adds 18 bytes of header and trailer, `Zlib` 6. For Zstandard and Brotli, `ZstdCompressLevel` / `ZstdEncoder.New` (default 3) and `BrotliCompressLevel` / `BrotliEncoder.New` (levels 0..4, default 4) fall back cleanly to raw or uncompressed blocks when input is incompressible. Zstandard levels 1 to 3 find matches through two hash tables, as the reference encoder's level 3 does, and code each block's sequences with tables fitted to it; levels 4 and above search hash chains with lazy matching, for smaller output at several times the cost (on a 180 KB JSON body, 9% smaller and about 6 times slower).
 
 ## Limits and errors
 
@@ -103,7 +103,7 @@ A `Content` pairs a token of `Accept-Encoding` and `Content-Encoding` with a fun
 Everything std.compress allocates comes from the `&Arena` you pass; nothing touches the heap behind your back.
 
 - The one-call decoders return a slice that lives in `a` (`from a`). They start with a buffer of four times the input and double it as needed, leaving outgrown buffers in the arena. `Gunzip` sizes its buffer from the last member's length field when that is plausible.
-- The one-call compressors allocate the output bound in `a`, and 448 KiB of scratch in a sub-arena that they free before they return.
+- The one-call compressors allocate the output bound in `a`, and 448 KiB of scratch in a sub-arena that they free before they return. `ZstdCompressLevel`'s scratch grows with the input up to about 1.1 MiB at levels 1 to 3, and 1.4 MiB above.
 - An `Inflater` holds about 11.5 KiB inline, and a 98,570-byte window and a 16 KiB input buffer in its arena.
 - An `Encoder` holds about 610 KiB in its arena; at level 0 about 162 KiB.
 - A `ZstdDecoder` holds about 17 KiB inline, and in its arena a 132 KiB input buffer, a 128 KiB literal buffer and its window.
@@ -947,12 +947,15 @@ export ZstdCompressLevel(a: &Arena, data: []u8, level: int): OutOfMemory![]u8 fr
 - Errors: OutOfMemory
 
 Compresses data into one RFC 8878 Zstandard frame with an XXH64 content
-checksum at the specified level (<= 0 emits raw/RLE blocks only; 1 to 3
-trades speed for stronger LZ77 matching and Huffman literal coding). No
-block expands past its raw form.
+checksum at the specified level: <= 0 emits raw/RLE blocks only; 1 to 3
+find matches with two hash tables (lower levels skip sooner through
+input without matches); 4 and above search hash chains with lazy
+matching, smaller and several times slower. No block expands past its
+raw form.
 
-Fails only with OutOfMemory. O(n); allocates the output bound in a and
-temporary match tables in a sub-arena freed before returning.
+Fails only with OutOfMemory. O(n); allocates the output bound in a, and
+match tables and buffers that grow with data (to about 1.1 MiB, or 1.4
+MiB from level 4) in a sub-arena freed before returning.
 
 ### `ZstdContent`
 
@@ -1145,8 +1148,8 @@ export ZstdEncoder.New(a: &Arena, level: int): OutOfMemory!ZstdEncoder from a
 - Errors: OutOfMemory
 
 Creates a streaming ZstdEncoder backed by a at level (<= 0 writes raw/RLE
-blocks only; 1 to 3 enables LZ77 and Huffman compression). Writes nothing
-until the first Write, Flush or Finish.
+blocks only; 1 and above compress as ZstdCompressLevel does). Writes
+nothing until the first Write, Flush or Finish.
 
 Fails only with OutOfMemory.
 

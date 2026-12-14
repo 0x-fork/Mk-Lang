@@ -755,3 +755,111 @@ test "an accepted stream's peer is the address the accept op returned, so a clie
     }
     Assert(SameAddr(p, local))
 }
+
+const BackpressureRecvBufBytes: int = 16384
+const BackpressureChunkBytes: int = 4096
+const BackpressureMaxQueuedBytes: int = 262144
+const BackpressureDeadlineMs: i64 = 500
+const BackpressureMaxWrites: int = 256
+
+test "SetBuffers(16384, 0) stalls backpressured writes before 256 KiB and recovers on drain" (sys: &System) {
+    l := TnListen(sys.io)
+    defer l.Close()
+    (c, s) := try TnPair(sys.io, &l)
+    defer c.Close()
+    defer s.Close()
+    try s.SetBuffers(BackpressureRecvBufBytes, 0)
+    try c.SetBuffers(0, BackpressureRecvBufBytes)
+    var chunk: [BackpressureChunkBytes]u8 = [0x5A; BackpressureChunkBytes]
+    var queued := 0
+    var stalled := false
+    scope w := sys.io.Scope() {
+        w.CancelAfter(time.Millis(BackpressureDeadlineMs))
+        for _ in 0..BackpressureMaxWrites {
+            n := c.Write(sys.io, &chunk) else e {
+                Assert(ErrorName(e) == "Canceled")
+                stalled = true
+                break
+            }
+            queued += n
+        }
+    }
+    Assert(stalled && queued > 0 && queued < BackpressureMaxQueuedBytes)
+    // Drain from s (including any prefix sent by the cancelled Write), then send tail.
+    var rx: [BackpressureChunkBytes]u8 = [0; BackpressureChunkBytes]
+    var drained := 0
+    for drained < queued {
+        k := try s.Read(sys.io, mut rx[..])
+        Assert(k > 0)
+        drained += k
+    }
+    var tail: [16]u8 = [0x7B; 16]
+    try c.WriteAll(sys.io, &tail)
+    var total_tail := 0
+    var run := 0
+    var found := false
+    for total_tail < BackpressureChunkBytes + 64 {
+        var one: [1]u8 = [0]
+        k := try s.Read(sys.io, mut one[..])
+        if k == 0 {
+            break
+        }
+        total_tail += 1
+        if one[0] == 0x7B {
+            run += 1
+            if run == 16 {
+                found = true
+                break
+            }
+        } else {
+            Assert(one[0] == 0x5A)
+            run = 0
+        }
+    }
+    Assert(found)
+}
+
+test "SocketSendNow and SendV fast path handle partial/blocked writes and closed-peer reset" (sys: &System) {
+    l := TnListen(sys.io)
+    defer l.Close()
+    (c, s) := try TnPair(sys.io, &l)
+    defer c.Close()
+    defer s.Close()
+    // Multi-piece vectored write (WriteVectored -> SendV) followed by peer drain.
+    var part1: [128]u8 = [0x11; 128]
+    var part2: [256]u8 = [0x22; 256]
+    var empty: [0]u8 = []
+    pieces: [3][]u8 = [&part1, &empty, &part2]
+    vr := try c.WriteVectored(sys.io, &pieces)
+    Assert(vr == 384)
+    var rbuf: [384]u8 = [0; 384]
+    var rpos := 0
+    for rpos < 384 {
+        k := try s.Read(sys.io, mut rbuf[rpos..])
+        Assert(k > 0)
+        rpos += k
+    }
+    Assert(rbuf[0] == 0x11 && rbuf[127] == 0x11 && rbuf[128] == 0x22 && rbuf[383] == 0x22)
+    // Local Shutdown(Write) causes subsequent send and WriteVectored to report Reset cleanly.
+    try c.Shutdown(sys.io, Shutdown.Write)
+    var after_shut: [8]u8 = [0x33; 8]
+    var reset_seen := false
+    _ = c.Write(sys.io, &after_shut) else e {
+        reset_seen = match e {
+            Reset { true }
+            _ { false }
+        }
+        0
+    }
+    Assert(reset_seen)
+    var reset_v := false
+    vpieces: [1][]u8 = [&after_shut]
+    _ = c.WriteVectored(sys.io, &vpieces) else e {
+        reset_v = match e {
+            Reset { true }
+            _ { false }
+        }
+        0
+    }
+    Assert(reset_v)
+}

@@ -86,8 +86,7 @@ ByteAlign(e: mut Enc, out: mut []u8) {
 
 // PutLe32 stores x little-endian at out[i..i + 4].
 PutLe32(out: mut []u8, i: int, x: u32) {
-    t := mut out[i..out.Len()]
-    w := mut t[0..4]
+    w := mut out[i..i + 4]
     w[0] = Trunc[u8](x)
     w[1] = Trunc[u8](x >> 8)
     w[2] = Trunc[u8](x >> 16)

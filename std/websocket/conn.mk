@@ -121,6 +121,8 @@ struct State {
     sh: Mutex[Shared]
     protocol: HeapList[u8]
     pongs: atomic.Atomic[u64]
+    failed: atomic.Atomic[u32]
+    owed_flag: atomic.Atomic[u32]
     client: bool
     deflate: bool
     message_bytes: int
@@ -141,7 +143,9 @@ State.New(h: &Heap, client: bool, o: &Options, rest: []u8): State from h {
     return State(rd: Mutex[ReadHalf].New(r), wl: sync.Semaphore.New(1),
         wr: Mutex[WriteHalf].New(WriteHalf(buf: [0; MaxHead + WriteChunk], keys: [0; KeyPool], used: KeyPool, torn: false)),
         sh: Mutex[Shared].New(Shared(fault: none, close_sent: false, owed: 0, pong: [0; MaxControl], pong_n: 0)),
-        protocol: HeapList[u8].New(h.Alloc()), pongs: atomic.Atomic[u64].New(0), client: client, deflate: false,
+        protocol: HeapList[u8].New(h.Alloc()), pongs: atomic.Atomic[u64].New(0),
+        failed: atomic.Atomic[u32].New(0), owed_flag: atomic.Atomic[u32].New(0),
+        client: client, deflate: false,
         message_bytes: o.message_bytes, frame_bytes: o.frame_bytes, pending_pongs: o.pending_pongs,
         close_limit: o.close)
 }
@@ -153,9 +157,11 @@ FreeState(b: Box[State], h: &Heap) {
 
 // State.Drop frees the message buffer of a state not in a box.
 State.Drop(self, h: &Heap) {
-    State(rd, wl, wr, sh, protocol, pongs, ..) := self
+    State(rd, wl, wr, sh, protocol, pongs, failed, owed_flag, ..) := self
     _ = wl
     _ = pongs
+    _ = failed
+    _ = owed_flag
     _ = sh.Into()
     _ = wr.Into()
     protocol.Free(h.Alloc())
@@ -193,6 +199,9 @@ Wrap(h: &Heap, conn: net.Conn, client: bool, o: &Options, rest: []u8): OutOfMemo
 // (rule Failed). sh is held for a load, so its lock is taken with the
 // cancellation masked.
 State.Check(&self, io: Io): Error!void {
+    if self.failed.Load(atomic.Acquire) == 0 {
+        return
+    }
     g := self.sh.Lock(io.NoCancel()) else e {
         fail e
     }
@@ -234,6 +243,7 @@ State.Store(&self, io: Io, e: Error): (f: Error, code: u16) {
     }
     if g.Ref().fault.IsNone() {
         g.Mut().fault = some(e)
+        self.failed.Store(1, atomic.Release)
     }
     f := g.Ref().fault else { e }
     code := CodeFor(&f)
@@ -319,20 +329,11 @@ WriteBytes(w: mut WriteHalf, client: bool, conn: &net.Conn, io: Io, op: u8, data
             try conn.WriteAll(io, w.buf[0..hn + n])
             return
         }
-        try conn.WriteAll(io, w.buf[0..hn])
-        try conn.WriteAll(io, data)
+        parts: [2][]u8 = [w.buf[0..hn], data]
+        _ = try conn.WriteVectored(io, &parts)
         return
     }
-    if w.used == KeyPool {
-        // The keys come from the OS's random source (5.3: unpredictable);
-        // masked, so a cancel cannot leave the pool half filled.
-        io.NoCancel().Random(mut w.keys) else {
-            fail Canceled
-        }
-        w.used = 0
-    }
-    key: [4]u8 = [w.keys[w.used], w.keys[w.used + 1], w.keys[w.used + 2], w.keys[w.used + 3]]
-    w.used += 4
+    key := try w.NextKey(io)
     var off := PutHead(mut w.buf, op, n, true, key)
     var at := 0
     var phase := 0
@@ -360,6 +361,7 @@ State.TakeOwed(&self, io: Io, out: mut [MaxControl]u8): Canceled!int {
     n := g.Ref().pong_n
     (mut out[0..n]).CopyFrom(g.Ref().pong[0..n])
     g.Mut().owed = 0
+    self.owed_flag.Store(0, atomic.SeqCst)
     g.Unlock()
     return n
 }
@@ -367,6 +369,9 @@ State.TakeOwed(&self, io: Io, out: mut [MaxControl]u8): Canceled!int {
 // State.SendOwed sends the owed pong, if one is, the caller holding wl
 // (rules Owed pongs and Replies).
 State.SendOwed(&self, conn: &net.Conn, io: Io): net.Error!void {
+    if self.owed_flag.Load(atomic.SeqCst) == 0 {
+        return
+    }
     var p: [MaxControl]u8 = [0; MaxControl]
     n := try self.TakeOwed(io, mut p)
     if n >= 0 {
@@ -376,6 +381,9 @@ State.SendOwed(&self, conn: &net.Conn, io: Io): net.Error!void {
 
 // State.Owes reports whether a pong is owed.
 State.Owes(&self, io: Io): bool {
+    if self.owed_flag.Load(atomic.SeqCst) == 0 {
+        return false
+    }
     o: bool
     {
         g := self.sh.Lock(io.NoCancel()) else {
@@ -455,6 +463,7 @@ State.OwePong(&self, io: Io, payload: []u8): Error!void {
     }
     (mut g.Mut().pong[0..payload.Len()]).CopyFrom(payload)
     g.Mut().pong_n = payload.Len()
+    self.owed_flag.Store(1, atomic.SeqCst)
     g.Unlock()
 }
 
@@ -476,6 +485,7 @@ State.Echo(&self, conn: &net.Conn, io: Io, code: u16) {
         sent = g.Ref().close_sent || g.Ref().fault.IsSome()
         if g.Ref().fault.IsNone() {
             g.Mut().fault = some(PeerClosed(code: code))
+            self.failed.Store(1, atomic.Release)
         }
         g.Mut().close_sent = true
     }
@@ -675,7 +685,7 @@ const FirstRoom: int = 65536
 ReadHalf.Whole(mut self, h: &Heap, conn: &net.Conn, a: &Arena, io: Io): Error!?Message from a {
     n := self.left
     var room := if n < FirstRoom { n } else { FirstRoom }
-    var out := a.Slice[u8](room) else {
+    var out := a.BytesUninit(room) else {
         return none
     }
     var got := if self.have - self.start < room { self.have - self.start } else { room }
@@ -684,7 +694,7 @@ ReadHalf.Whole(mut self, h: &Heap, conn: &net.Conn, a: &Arena, io: Io): Error!?M
     for got < n {
         if got == room {
             room = if n - room < room { n } else { 2 * room }
-            bigger := a.Slice[u8](room) else {
+            bigger := a.BytesUninit(room) else {
                 try self.Keep(h, out[0..got])
                 return none
             }

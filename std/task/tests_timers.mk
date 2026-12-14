@@ -421,3 +421,53 @@ test "RT8-Tm-ScanClamp with ncarriers at want + 1, as StartCarrier leaves it for
     }
     Assert(TmHeapsClean() == 0)
 }
+
+const HrSleepTasks = 16
+const HrSleepRounds = 40
+const HrSleepSamples = HrSleepTasks * HrSleepRounds
+const HrSleepTargetNs: i64 = 2_000_000
+const HrSleepP99Idx = (HrSleepSamples * 99) / 100
+const HrSleepMaxP99Ns: i64 = 10_000_000
+
+// TmHrSleepWorker records HrSleepRounds consecutive 2 ms sleeps into out[base..].
+TmHrSleepWorker(io: Io, base: int, out: []raw.Atomic[i64]) {
+    dur := core.DurationOf(HrSleepTargetNs)
+    for r in 0..HrSleepRounds {
+        t0 := BenchNow()
+        io.Sleep(dur) else {}
+        out[base + r].Store(BenchNow() - t0)
+    }
+}
+
+test "RT-Bench-HrSleepP99 concurrent 2 ms sleeps keep p99 well below coarse tick" (sys: &System) {
+    var ar := Arena.New(sys.heap) else {
+        Assert(false)
+        return
+    }
+    defer ar.Free()
+    slots := ar.Slice[raw.Atomic[i64]](HrSleepSamples) else {
+        Assert(false)
+        return
+    }
+    shared := slots[..]
+    scope s := sys.io.Scope() {
+        for k in 0..HrSleepTasks {
+            s.go TmHrSleepWorker(sys.io, k * HrSleepRounds, shared)
+        }
+    }
+    var samples := [i64(0); HrSleepSamples]
+    for i in 0..HrSleepSamples {
+        samples[i] = slots[i].Load()
+    }
+    for i in 1..HrSleepSamples {
+        v := samples[i]
+        var j := i
+        for j > 0 && samples[j - 1] > v {
+            samples[j] = samples[j - 1]
+            j -= 1
+        }
+        samples[j] = v
+    }
+    Assert(samples[HrSleepP99Idx] < HrSleepMaxP99Ns)
+    Assert(TmHeapsClean() == 0)
+}

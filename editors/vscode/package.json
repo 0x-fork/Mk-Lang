@@ -2,7 +2,7 @@
   "name": "mk-lang",
   "displayName": "Mk",
   "description": "Mk language support: highlighting, and navigation, hover and diagnostics through mk lsp.",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "publisher": "zerodayokay",
   "license": "MIT",
   "repository": {

@@ -542,21 +542,27 @@ PrepPath(op: *Op, q: *u8): bool {
     }
 }
 
+// Per-ring 16-bit generation layout: low 10 bits sequence, upper 6 bits ring index
+// (MaxUringRings == 64), avoiding shared PollPage.generation cache-line bouncing.
+const UringGenSeqMask: u32 = 0x3FF
+const UringGenRingMask: u32 = 0x3F
+const UringGenRingShift: u32 = 10
+const UringUserDataGenShift: u64 = 48
+
 // SubmitPreparedOn stamps the ring index, generation and user_data and pushes
 // the SQE onto ring r.
 SubmitPreparedOn(r: *UringRing, op: *Op, q: *u8) {
-    pp := PP()
     unsafe "PollInit ran, so PP() is the page it made, which lives until exit; op is the submitter's until this push, and q is the SQE slot it reserved" {
-        // Edge: none; a counter: distinct values per submission are all it
-        // needs, and the user_data it builds is published with the SQE by
+        // Edge: none; a per-ring counter: distinct values per submission are all
+        // it needs, and the user_data it builds is published with the SQE by
         // the tail store.
-        g := ((*pp).generation.Add(1) +% 1) & 0xFFFF
+        g := (((*r).sq_gen.Add(1) +% 1) & UringGenSeqMask) | (((*r).index & UringGenRingMask) << UringGenRingShift)
         o := OsArea(op)
         Put32(o, OsGen, g)
         // Record the ring index before publishing user_data so UringCancel
         // reads the matching ring once it observes a non-zero user_data.
         Put32(o, OsRing, (*r).index)
-        ud := u64(raw.Addr(op)) | (u64(g) << 48)
+        ud := u64(raw.Addr(op)) | (u64(g) << UringUserDataGenShift)
         // Atomic because a PollCancel on another thread may read it now;
         // the SQE's own copy is published by PushRing's tail store.
         (*UserData(op)).Store(ud)

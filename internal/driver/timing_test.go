@@ -32,6 +32,7 @@ var stdTimingBlocks = []string{
 	"RT-Signal-Cancel", "RT-Pool-CancelQueued", "RT-Io-CancelInFlight",
 	"RT-F13-PoolCancelNoBleed", "RT-F13-PoolCancelEarly",
 	"RT-MN-ReapClear", "RT-Linger-Ends", "RT-HeapPurge-Idle",
+	"RT-Bench-HrSleepP99",
 }
 
 // stdTimingBlock reports whether the block named name (its first word is

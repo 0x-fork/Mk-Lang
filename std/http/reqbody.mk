@@ -128,13 +128,13 @@ NewH1BodyIn(
 // max_bytes reads; a body left unfinished closes the connection, with a
 // lingering close (ServeConnLoop).
 H1DrainBody(cell: &Mutex[?net.Conn], b: &Mutex[H1BodyState], io: Io, pace: time.Duration, max_bytes: int) {
-    var discard: [4096]u8 = [0; 4096]
+    var discard: [16384]u8 = [0; 16384]
     var drained := 0
     var more := true
     scope ds := io.Scope() {
         ds.CancelAfter(pace)
         for more && drained < max_bytes {
-            n := H1StreamRead(cell, b, io, pace, mut discard) else { 0 }
+            n := H1StreamReadStep(cell, b, io, pace, false, mut discard) else { 0 }
             if n == 0 {
                 more = false
             }
@@ -159,17 +159,24 @@ H1FinishBody(b: &Mutex[H1BodyState], io: Io, dst: mut [8192]u8): (rest: int, don
     return out
 }
 
-// ReadCellPaced reads into dst from cell bounded by pace, distinguishing a
-// timeout, a scope cancellation, and a peer EOF / transport failure.
-ReadCellPaced(cell: &Mutex[?net.Conn], io: Io, pace: time.Duration, dst: mut []u8): Error!int {
+// ReadCellStep reads into dst from cell; when paced is true it bounds the
+// read by pace, distinguishing a timeout, a scope cancellation, and a peer EOF
+// / transport failure. Callers already inside an enclosing paced scope (such
+// as H1DrainBody) pass paced false to avoid recreating a timer scope per
+// chunk.
+ReadCellStep(cell: &Mutex[?net.Conn], io: Io, pace: time.Duration, paced: bool, dst: mut []u8): Error!int {
     var n := 0
     var expired := false
-    scope rs := io.Scope() {
-        rs.CancelAfter(pace)
-        n = CellRead(cell, io, dst)
-        if n == 0 {
-            expired = rs.Expired()
+    if paced {
+        scope rs := io.Scope() {
+            rs.CancelAfter(pace)
+            n = CellRead(cell, io, dst)
+            if n == 0 {
+                expired = rs.Expired()
+            }
         }
+    } else {
+        n = CellRead(cell, io, dst)
     }
     if n > 0 {
         return n
@@ -181,7 +188,17 @@ ReadCellPaced(cell: &Mutex[?net.Conn], io: Io, pace: time.Duration, dst: mut []u
     fail ReadError
 }
 
+// ReadCellPaced reads into dst from cell bounded by pace, distinguishing a
+// timeout, a scope cancellation, and a peer EOF / transport failure.
+ReadCellPaced(cell: &Mutex[?net.Conn], io: Io, pace: time.Duration, dst: mut []u8): Error!int {
+    return try ReadCellStep(cell, io, pace, true, dst)
+}
+
 H1StreamRead(cell: &Mutex[?net.Conn], b: &Mutex[H1BodyState], io: Io, pace: time.Duration, dst: mut []u8): Error!int {
+    return try H1StreamReadStep(cell, b, io, pace, true, dst)
+}
+
+H1StreamReadStep(cell: &Mutex[?net.Conn], b: &Mutex[H1BodyState], io: Io, pace: time.Duration, paced: bool, dst: mut []u8): Error!int {
     var g := try b.Lock(io)
     defer g.Unlock()
     st := g.Mut()
@@ -223,7 +240,7 @@ H1StreamRead(cell: &Mutex[?net.Conn], b: &Mutex[H1BodyState], io: Io, pace: time
             return k
         }
         top := if st.left < dst.Len() { st.left } else { dst.Len() }
-        n := ReadCellPaced(cell, io, pace, mut dst[0..top]) else e {
+        n := ReadCellStep(cell, io, pace, paced, mut dst[0..top]) else e {
             st.failed = true
             fail e
         }
@@ -243,7 +260,7 @@ H1StreamRead(cell: &Mutex[?net.Conn], b: &Mutex[H1BodyState], io: Io, pace: time
         if st.s == st.e {
             st.s = 0
             st.e = 0
-            n := ReadCellPaced(cell, io, pace, mut st.rb[0..HeadBuf]) else e {
+            n := ReadCellStep(cell, io, pace, paced, mut st.rb[0..HeadBuf]) else e {
                 st.failed = true
                 fail e
             }

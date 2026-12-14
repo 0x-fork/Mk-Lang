@@ -160,6 +160,9 @@ export struct ServerOptions {
     /// When true, Request.body is empty and body_bytes is enforced as the
     /// handler reads. Default false.
     export stream_bodies: bool
+    /// Socket SO_RCVBUF size in bytes applied to each accepted TCP connection
+    /// when positive; 0 leaves the OS default unchanged.
+    export socket_recv_buf_bytes: int
     h3_port: int
     sealed: u8
 }
@@ -169,4 +172,4 @@ export struct ServerOptions {
 /// plain TCP.
 export const DefaultServerOptions: ServerOptions = ServerOptions(connections: 10000, header_bytes: 32768, body_bytes: 8388608,
     request_header: time.Seconds(30), keep_alive: time.Seconds(75), secure: none, h2: false, h2c: false,
-    h2_streams: 100, h3: none, alt_svc: true, stream_bodies: false, h3_port: 0, sealed: 0)
+    h2_streams: 100, h3: none, alt_svc: true, stream_bodies: false, socket_recv_buf_bytes: 0, h3_port: 0, sealed: 0)

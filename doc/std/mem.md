@@ -49,7 +49,7 @@ import std.mem
 | An allocator over your own functions | `Custom(ctx, table)` with an `AllocTable` (unsafe) |
 | Store values under typed handles in an arena, reuse freed slots | `Pool[T]`: `Add`, `Get`, `GetMut`, `GetPair`, `GetManyMut3`, `GetManyMut`, `Free`, `Iter`, `IterMut`, `Sweep` |
 | Store plain or linear values under typed handles in an allocator | `HeapPool[T]`: `Add`, `Get`, `GetMut`, `GetPair`, `GetManyMut3`, `GetManyMut`, `Take`, `Replace`, `FreeWith`, `Remove`, `Iter`, `IterMut`, `Sweep`, `SweepWith`, `Free`, `FreeEmpty`, `FreeEach` |
-| Share a value built in its own arena among tasks, freed with the last handle | `FrozenArena[Root: Share]`: `New`, `Next`, `Clone`, `With`, `WithView`, `Free` |
+| Share a value built in its own arena among tasks, freed with the last handle | `FrozenArena[Root: Share]`: `New`, `Next`, `Clone`, `With`, `WithView`, `Free`, `HeldBy`, `HeldForSlice` |
 | A field's byte offset | `OffsetOf[T]("field")` |
 | A prefetch hint | `Prefetch(p, write)` |
 | A value of zero bytes, such as a C struct of many fields | `Zeroed[T]()` |
@@ -147,6 +147,7 @@ PurgeAll[T](p: mut mem.Pool[T]): int {
 - **The last handle.** `Free` returns whether it dropped the last handle, so the caller may then give back what the value named by plain data, such as a code range it copied out through `With`. Exactly one `Free` of a box returns `true`, and by then every other handle's `With` has ended. A `Free` whose answer you do not need is written `_ = h.Free()` (E0209).
 - **Rules.** A handle is linear. Every handle is `Send` and `Share`, since `Root` is `Share` and a handle only reads it. `New` and `Next` panic with code 8 on a linear `Root`, since freeing the arena would drop the value unended.
 - **Cost.** `New` and `Next` allocate one box and the arena's first chunk on the heap, then run the build. `Clone` and `Free` cost one atomic operation each; the last `Free` also frees the arena. `With` and `WithView` cost nothing beyond their callback.
+- **Held memory.** `HeldBy(block)` is what the box and the arena's chunks hold, with `block(size, align)` giving what each allocation of `size` bytes at `align` takes: `size` itself counts the bytes asked, and a module that knows the heap's block sizes passes them, as `websocket.ServerFrame.HeldBytes` does. Every handle gives the same figure, and it never changes, since nothing allocates after the build. `HeldForSlice(n, block)` is the same figure computed before the build, for a value whose build makes one `Slice[u8]` of `n` bytes and nothing else.
 
 ```mk
 // verdict: ok
@@ -1156,6 +1157,36 @@ all, so when Free returns true every other handle's With has ended: the
 caller may then give back what the value named by plain data (a code
 range it copied out through With). O(the arena's chunks) for the last
 handle, O(1) for any other; allocates nothing.
+
+### `FrozenArena.HeldBy`
+
+```
+export FrozenArena[Root].HeldBy(&self, block: fn(int, int): int): int
+```
+
+What the box and its arena hold, as block gives it for each of their
+allocations from the bytes asked of the heap and the alignment: the box
+(its count, the Heap's address, the arena and the value), then every
+chunk of the arena (4 KiB or more each). With block(size, align) =
+size it is the bytes asked; a module that knows the heap's block sizes
+passes them (std.websocket's ServerFrame.HeldBytes), so a queue bounded
+by memory charges what a handle keeps alive. Every handle on the box
+gives the same figure, and it never changes: nothing allocates in the
+arena after the build, and no block is resized. O(the arena's chunks);
+allocates nothing.
+
+### `FrozenArena.HeldForSlice`
+
+```
+export FrozenArena[Root].HeldForSlice(n: int, block: fn(int, int): int): int
+```
+
+What HeldBy(block) gives, computed before anything is allocated, for a
+box whose build makes one Slice[u8] of n bytes in its arena and nothing
+else (an encoded message, a frame), on a hosted target: the box, the
+arena's first chunk, and when the slice does not fit there the chunk it
+takes. For a bound checked before the value is built. O(1); allocates
+nothing.
 
 ### `FrozenArena.New`
 

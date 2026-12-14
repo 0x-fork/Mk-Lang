@@ -11,6 +11,7 @@
 // zstd decoder (zstd*.mk).
 
 import std.raw
+import std.simd.kernel
 
 const ZxPrime1: u64 = 0x9E3779B185EBCA87
 const ZxPrime2: u64 = 0xC2B2AE3D27D4EB4F
@@ -68,9 +69,16 @@ ZxUpdate(x: mut ZxState, data: []u8) {
         ZxStripe(x, &t)
         x.tn = 0
     }
-    for n - i >= 32 {
-        ZxStripe(x, data[i..i + 32])
-        i += 32
+    if n - i >= 32 {
+        var v1 := x.v1
+        var v2 := x.v2
+        var v3 := x.v3
+        var v4 := x.v4
+        i += kernel.ZstdXxh64Stripes(data[i..n], mut v1, mut v2, mut v3, mut v4)
+        x.v1 = v1
+        x.v2 = v2
+        x.v3 = v3
+        x.v4 = v4
     }
     if i < n {
         (mut x.tail[0..n - i]).CopyFrom(data[i..n])

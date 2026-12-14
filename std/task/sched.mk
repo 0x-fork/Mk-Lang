@@ -42,6 +42,7 @@
 // "RT-Linger-Ends" (it goes idle again) and "RT-NextWaits" (a task stuck
 // in a runnext is still taken).
 
+import std.atomic
 import std.raw
 import std.rt
 import std.sys
@@ -123,10 +124,10 @@ struct TaskState {
     // pqueued_n mirrors pqueued (stored under plock with each change), so a
     // spinning pool thread reads it without the lock (PoolSpin).
     pqueued_n: raw.Atomic[u32]
-    // pspinning is 1 while a pool thread spins (PoolSpin): one spins at a
-    // time (PoolMain's Cas), the others go straight to SemWait. pspin_live
-    // counts the threads inside PoolSpin and pspin_max is its largest value:
-    // test counters (test "RT-Pool-SpinCap").
+    // pspinning counts the pool threads currently inside PoolSpin (bounded by
+    // min(ncarriers, PoolMaxSpinners)); the others go straight to SemWait.
+    // pspin_live counts the threads inside PoolSpin and pspin_max is its
+    // largest value: test counters (test "RT-Pool-SpinCap").
     pspinning: raw.Atomic[u32]
     pspin_live: raw.Atomic[u32]
     pspin_max: raw.Atomic[u32]
@@ -641,7 +642,13 @@ StealRounds(c: *Carrier): *Task {
         t0 := sys.Now()
         // Linger: this search saw a runnext occupied.
         (*c).next_seen_at = t0
-        for sys.Now() - t0 < StealNextWait {
+        for {
+            for _ in 0..SpinPauseBatch {
+                atomic.Pause()
+            }
+            if sys.Now() - t0 >= StealNextWait {
+                break
+            }
         }
         start := Trunc[int](NextRand(c) % Trunc[u64](n))
         for k in 0..n {
@@ -677,8 +684,9 @@ StealRounds(c: *Carrier): *Task {
 // search ends through Found or Idle (the header). LingerMax bounds
 // the CPU a spinner spends beside a busy pair: after it, the carrier goes
 // idle, and the next WakeOne wakes it (test "RT-Linger-Ends").
-const LingerNs: i64 = 20_000
-const LingerMax: i64 = 200_000
+const SpinPauseBatch: int = 16
+const LingerNs: i64 = 4_000
+const LingerMax: i64 = 12_000
 const LingerPause: i64 = 1_000
 
 // The pool linger. A carrier whose task just parked in Blocking (pool_wait,
@@ -692,7 +700,7 @@ const LingerPause: i64 = 1_000
 // spinner and ends in Found or Idle. A job longer than the bound costs
 // PoolLingerNs of one carrier's CPU once, then the path without it
 // (the PoolLinger-Ends block checks that it stops spinning).
-const PoolLingerNs: i64 = 50_000
+const PoolLingerNs: i64 = 8_000
 
 // Linger is true when c, spinning after a fruitless search, searches
 // again (above); it waits LingerPause first, so the search does not read
@@ -708,7 +716,16 @@ Linger(c: *Carrier): bool {
             // The pause ends early when the global queue has a task (a
             // pool job's ready lands there): the next search takes it.
             // Edge: none; a hint, the pop reads the queue under glock.
-            for (*TS()).glen.Load() == 0 && sys.Now() - now < LingerPause {
+            for {
+                for _ in 0..SpinPauseBatch {
+                    if (*TS()).glen.Load() != 0 {
+                        return true
+                    }
+                    atomic.Pause()
+                }
+                if sys.Now() - now >= LingerPause {
+                    break
+                }
             }
             return true
         }

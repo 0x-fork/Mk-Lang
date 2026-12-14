@@ -36,6 +36,8 @@ import std.time
 //   handwrite      proc.Inherited: two files; write "AA" at 0
 //                  through the first and "BB" at 5 through the second,
 //                  print which writes were refused
+//   exe            args[0] as this child got it, then proc.Executable's
+//                  answer, each on its own line
 //   anything else  PtChild's modes (gen, cat, sleep, nap...)
 SpChild(sys: &System): never {
     mode := sys.args[2]
@@ -170,6 +172,15 @@ SpChild(sys: &System): never {
     }
     if PtSame(mode, "handwrite") {
         SpHandWriteChild(sys)
+    }
+    if PtSame(mode, "exe") {
+        p := Executable(sys.arena, sys.io) else { Exit(89) }
+        out.Str(sys.args[0]) else { Exit(89) }
+        out.Str("\n") else { Exit(89) }
+        out.Str(p) else { Exit(89) }
+        out.Str("\n") else { Exit(89) }
+        out.Flush() else { Exit(89) }
+        Exit(0)
     }
     PtChild(sys)
 }
@@ -349,12 +360,9 @@ test "Spawn: exit codes 0, 7 and 255 come back as Status.code with no signal" (s
     }
 }
 
-test "Spawn: NotFound for no args, an empty name and a missing program; Os(0) for a stream given a disposition it cannot take" (sys: &System) {
+test "Spawn: NotFound for no args and a missing program; Os(0) for a stream given a disposition it cannot take" (sys: &System) {
     io := sys.io
     var c := DefaultCommand
-    Assert(PtSame(PtName(SpErr(sys, &c)), "NotFound"))
-    var empty: [1]str = [""]
-    c.args = &empty
     Assert(PtSame(PtName(SpErr(sys, &c)), "NotFound"))
     var missing: [1]str = ["mk-proc-no-such-program-4f1c"]
     c.args = &missing
@@ -382,6 +390,32 @@ test "Spawn: NotFound for no args, an empty name and a missing program; Os(0) fo
     t.stdout = Stdio.Pipe
     Assert(SpIsOs(SpErr(sys, &t), 0))
     p.Close()
+}
+
+test "Spawn: an empty args[0] starts this program again in another directory, whose args[0] is the path Executable gives and whose other arguments are passed through" (sys: &System) {
+    if sys.args.Len() > 2 {
+        SpChild(sys)
+    }
+    exe := Executable(sys.arena, sys.io).Must()
+    eb := exe.AsBytes()
+    i := SpLastSep(eb, eb.Len() - 1)
+    j := SpLastSep(eb, i - 1)
+    Assert(j > 0)
+    // The child runs in the executable's grandparent, which is not where
+    // it lives, and no PATH entry names the executable's own directory.
+    dir := str.From(eb[0..j]) else { "" }
+    var c := DefaultCommand
+    var a: [3]str = ["", sys.args[1], "exe"]
+    c.args = &a
+    c.stdout = Stdio.Pipe
+    c.dir = some(dir)
+    var b: [8192]u8 = [0; 8192]
+    var n := SpOut(sys, &c, mut b)
+    Assert(SpText(b[0..n], sys.arena.Fmt("{e}\n{e}\n", (e: exe)).Must()))
+    var e: [6]str = ["", sys.args[1], "echoargs", "a b", "", "\u{fc}"]
+    c.args = &e
+    n = SpOut(sys, &c, mut b)
+    Assert(SpText(b[0..n], "a b\n\n\u{fc}\n"))
 }
 
 test "Spawn: stderr joined to stdout arrives on the one pipe, and a Null stdin reads its end at once" (sys: &System) {

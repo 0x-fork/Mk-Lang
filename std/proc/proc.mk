@@ -1,17 +1,22 @@
 // Why: a program needs to wait for a signal sent to it, to end itself with
-// a code after flushing its output, and to take the handles its parent
-// passed; none of that belongs to a child process.
+// a code after flushing its output, to take the handles its parent passed,
+// and to name its own executable to start it again; none of that belongs
+// to a child process.
 //
-// What: Signal, WaitSignal, Inherited and Exit.
+// What: Signal, WaitSignal, Inherited, Exit and Executable, with ExeIn,
+// the path Spawn reads an empty args[0] as.
 //
 // How: WaitSignal goes through IoTable.signal, Inherited reads MK_HANDLES as
 // the runtime checked it at start-up, and Exit calls rt.Exit, which flushes
-// the standard streams first. Nothing here allocates but Inherited.
+// the standard streams first. Executable asks the OS (std.sys's ExePath:
+// /proc/self/exe on Linux, GetModuleFileNameW on Windows) on a native Io
+// only. Nothing here allocates but Inherited and Executable.
 
 import std.core
 import std.net
 import std.raw
 import std.rt
+import std.sys
 
 /// A signal a program can wait for with WaitSignal, or send to a child
 /// with Child.Signal.
@@ -125,4 +130,49 @@ export Exit(code: int): never {
         raw.Fail(5, "proc.Exit: the code is outside i32")
     }
     rt.Exit(code)
+}
+
+// ExePathMax bounds this program's path on Linux (PATH_MAX, readlink's
+// limit for /proc/self/exe); on Windows the bound is CandBytes, the
+// 32,767 UTF-16 units of the longest path at 3 bytes of UTF-8 each.
+const ExePathMax: int = 4096
+
+/// The path of this program's own executable file, copied into a: on Linux
+/// what /proc/self/exe names (absolute, with links resolved), on Windows
+/// the file the program was loaded from (GetModuleFileNameW). sys.args[0]
+/// is the name the program was started as, which may be a bare name found
+/// in a directory PATH does not hold, or a path relative to a directory
+/// since left; this names the file itself. Spawn and Run read an empty
+/// args[0] as this path, so a program can start itself again without it.
+///
+/// Errors: Unsupported under an Io that is not the OS's (a std.sim Io, a
+/// Recorder or a Replayer), whose world holds no file of this program;
+/// OutOfMemory when a cannot hold the path; Os(0) when the OS gives no
+/// path, or one that is not UTF-8.
+///
+/// O(path): one system call (two on Windows for a path of 1,024 UTF-16
+/// units or more); allocates the path in a, and a buffer of 4 KiB on Linux,
+/// 96 KiB on Windows, in a sub-arena of a freed before it returns.
+export Executable(a: &Arena, io: Io): Error!str from a {
+    if !core.IsNative(io) {
+        fail Unsupported
+    }
+    var x := try a.Sub()
+    defer x.Free()
+    return try a.Dup(try ExeIn(&x))
+}
+
+// ExeIn is this program's path, in x (Executable's answer, and Spawn's
+// args[0] for an empty one): Os(0) when the OS gives none, or one that is
+// not UTF-8. One system call; allocates the buffer ExePath fills in x.
+ExeIn(x: &Arena): Error!str from x {
+    n := if Target.os == core.Os.Windows { CandBytes } else { ExePathMax }
+    buf := try x.Slice[u8](n)
+    k := sys.ExePath(mut buf[..])
+    if k <= 0 {
+        fail Os(code: 0)
+    }
+    return str.From(buf[0..k]) else {
+        fail Os(code: 0)
+    }
 }

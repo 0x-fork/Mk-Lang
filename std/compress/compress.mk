@@ -46,7 +46,7 @@ FirstCap(n: int, lim: int): int {
 
 // Le32 is the 4 bytes of b at i as a little-endian word.
 Le32(b: []u8, i: int): u32 {
-    w := b[i..b.Len()][0..4]
+    w := b[i..i + 4]
     return u32(w[0]) | (u32(w[1]) << 8) | (u32(w[2]) << 16) | (u32(w[3]) << 24)
 }
 

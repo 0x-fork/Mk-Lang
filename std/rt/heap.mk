@@ -3,7 +3,8 @@
 // safe to call from any thread.
 //
 // What: the process heap behind ProcessHeap: HeapAlloc, HeapResize,
-// HeapUsable and HeapFree, the size classes, and per-carrier magazines.
+// HeapUsable and HeapFree, the size classes, and per-carrier magazines;
+// HeapHeld and HeapBlockFor, the bytes a block takes and will take.
 //
 // How: magazines cache small blocks by carrier and size class. Each
 // page tracks an owner hint and a lock-free xthread_free list. Remote
@@ -925,6 +926,67 @@ export HeapUsable(p: *u8, align: int): int {
         m := raw.Of(&(*h).pages[i])
         return if (*m).class == SpanHead { int((*m).span) * PageBytes } else { int((*m).block) }
     }
+}
+
+/// HeapHeld is the heap memory the live block p (HeapAlloc's, at align)
+/// takes, for std's figures of what a value holds (std.mem's
+/// FrozenArena.HeldBytes): HeapUsable's figure for a small or large block,
+/// and for a huge one its committed pages with the lead before the block
+/// (64 KiB, or align when larger), which holds its header; a huge block
+/// grown in place counts its growth. The address space a huge block keeps
+/// reserved past its pages to grow into is not counted: nothing is
+/// committed there. 0 for the dangling pointer of a zero-size request.
+/// Like HeapUsable, it needs p live and the align of its allocation.
+/// O(1); allocates nothing.
+export HeapHeld(p: *u8, align: int): int {
+    if !Real(p) {
+        return 0
+    }
+    n := HeapUsable(p, align)
+    h := HeaderOf(p, align)
+    unsafe "h is the header of p's segment or reservation, p live" {
+        if (*h).kind == KindHuge {
+            return n + Trunc[int](raw.Addr(p) - (*h).base)
+        }
+    }
+    return n
+}
+
+/// HeapBlockFor is HeapHeld's figure for the block HeapAlloc(size, align)
+/// returns, before it grows, computed from the request alone by
+/// HeapAlloc's own rules: the class ClassIndex picks for a small block
+/// (max(size, align) of 8 KiB or less), whole 64 KiB pages for a large
+/// one (to 1 MiB), and for a huge one (over 1 MiB, or align past 4 KiB)
+/// its lead and size rounded up to 64 KiB pages. 0 for what HeapAlloc
+/// answers with no block: an align that is not a power of two from 1 to
+/// MaxAlign, a size past 2^46, and a size of 0 or less at an align under
+/// 4 MiB (the dangling pointer). RT-Heap-HeldFor checks it against
+/// HeapHeld for every path and alignment. O(1); allocates nothing.
+export HeapBlockFor(size: int, align: int): int {
+    if !AlignOk(align) {
+        return 0
+    }
+    var n := size
+    if n <= 0 {
+        if align < SegBytes {
+            return 0
+        }
+        n = 1
+    }
+    if align > 4096 || n > LargeMax {
+        if n > (1 << 46) {
+            return 0
+        }
+        lead := if align > PageBytes { align } else { PageBytes }
+        return (lead + n + PageBytes - 1) / PageBytes * PageBytes
+    }
+    if align > n {
+        n = align
+    }
+    if n > SmallMax {
+        return (n + PageBytes - 1) / PageBytes * PageBytes
+    }
+    return Classes[ClassIndex(n, align)]
 }
 
 /// HeapFree returns the block p to the heap. A dangling p returns at once,

@@ -22,6 +22,9 @@ const SoReusePort: uint = 15
 const SoMaxConn: uint = 4096
 const IpProtoIpv6: uint = 41
 const Ipv6V6Only: uint = 26
+const NetEintr: int = -4
+const NetEagain: int = -11
+const NetMaxTransfer: int = 0x7FFF_0000
 
 /// SocketOpen makes a TCP socket of family (Inet4, Inet6); value is the fd.
 /// O(1) system calls; allocates nothing beyond the OS socket.
@@ -34,6 +37,97 @@ export SocketOpen(family: u16, async: bool): OsResult {
 /// O(1); allocates nothing.
 export TestSkipOff(): bool {
     return true
+}
+
+/// SkipSockets reports whether non-blocking socket fast paths are enabled
+/// before falling back to the poller (true when io_uring is active).
+/// O(1); allocates nothing.
+export SkipSockets(): bool {
+    return IsUring()
+}
+
+/// SocketRecvNow performs a non-blocking recvfrom on h when io_uring is active:
+/// returns Ok(n >= 0) when bytes or EOF arrived immediately, Ok(-1) on EAGAIN,
+/// FailWith(Unsupported) on epoll, or a mapped failure.
+/// O(1) system calls; allocates nothing.
+export SocketRecvNow(h: uint, buf: *u8, len: int): OsResult {
+    if !IsUring() {
+        return FailWith(core.SysErr.Unsupported)
+    }
+    n := if len < 0 { 0 } else if len > NetMaxTransfer { NetMaxTransfer } else { len }
+    unsafe "buf holds n bytes; non-blocking recvfrom with MSG_DONTWAIT" {
+        for {
+            r := Syscall(Nrs().recvfrom, h, raw.Addr(buf), Trunc[uint](n), MsgDontWait, 0, 0)
+            if r == NetEintr {
+                continue
+            }
+            if r == NetEagain {
+                return Ok(-1)
+            }
+            if IsErr(r) {
+                return SockFail(i64(-r))
+            }
+            return Ok(i64(r))
+        }
+    }
+}
+
+/// SocketSendNow performs a non-blocking sendto on h when io_uring is active:
+/// returns Ok(n >= 0) when bytes were sent immediately, Ok(-1) on EAGAIN,
+/// FailWith(Unsupported) on epoll, or a mapped failure.
+/// O(1) system calls; allocates nothing.
+export SocketSendNow(h: uint, buf: *u8, len: int): OsResult {
+    if !IsUring() {
+        return FailWith(core.SysErr.Unsupported)
+    }
+    n := if len < 0 { 0 } else if len > NetMaxTransfer { NetMaxTransfer } else { len }
+    unsafe "buf holds n bytes; non-blocking sendto with MSG_NOSIGNAL | MSG_DONTWAIT" {
+        for {
+            r := Syscall(Nrs().sendto, h, raw.Addr(buf), Trunc[uint](n), MsgNoSignal | MsgDontWait, 0, 0)
+            if r == NetEintr {
+                continue
+            }
+            if r == NetEagain {
+                return Ok(-1)
+            }
+            if IsErr(r) {
+                return SockFail(i64(-r))
+            }
+            return Ok(i64(r))
+        }
+    }
+}
+
+/// SocketSendVNow performs a non-blocking sendmsg on h when io_uring is active:
+/// iov holds count (base, len) u64 pairs; returns Ok(n >= 0) when bytes were
+/// sent immediately, Ok(-1) on EAGAIN, FailWith(Unsupported) on epoll, or a
+/// mapped failure. O(1) system calls; allocates nothing.
+export SocketSendVNow(h: uint, iov: *u8, count: int): OsResult {
+    if !IsUring() {
+        return FailWith(core.SysErr.Unsupported)
+    }
+    if count <= 0 {
+        return Ok(0)
+    }
+    c := if count > NetMaxTransfer { NetMaxTransfer } else { count }
+    unsafe "iov holds c (base, len) u64 pairs; non-blocking sendmsg with MSG_NOSIGNAL | MSG_DONTWAIT" {
+        var m: [7]u64 = [0; 7]
+        m[2] = u64(raw.Addr(iov))
+        m[3] = Trunc[u64](c)
+        for {
+            r := Syscall(Nrs().sendmsg, h, raw.Addr(raw.Data(&m)), MsgNoSignal | MsgDontWait, 0, 0, 0)
+            if r == NetEintr {
+                continue
+            }
+            if r == NetEagain {
+                return Ok(-1)
+            }
+            if IsErr(r) {
+                return SockFail(i64(-r))
+            }
+            return Ok(i64(r))
+        }
+    }
 }
 
 /// SocketOpenUdp makes a UDP socket of family for the poller:

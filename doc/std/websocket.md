@@ -19,7 +19,8 @@ import std.websocket
 - [Errors](#errors)
 - [Memory and cost](#memory-and-cost)
 - [Cancellation](#cancellation)
-- [Examples](#examples): [an echo server and client](#an-echo-server-and-client), [a server that closes](#a-server-that-closes), [dial a URL that may need TLS](#dial-a-url-that-may-need-tls)
+- [Batches and shared frames](#batches-and-shared-frames)
+- [Examples](#examples): [an echo server and client](#an-echo-server-and-client), [a server that closes](#a-server-that-closes), [dial a URL that may need TLS](#dial-a-url-that-may-need-tls), [a broadcaster's writer](#a-broadcasters-writer)
 - [API](#api)
 
 ## The main pieces
@@ -29,6 +30,8 @@ import std.websocket
 | Connect to a server | `Dial(h, a, io, &u, &o)` with a parsed `url.Url` and `Options` |
 | Accept a client in an HTTP handler | `link.Takeover()`, then `Accept(h, io, req, t, protocols, allow)` |
 | Send a message | `Conn.Send(io, kind, data)` with `Kind.Text` or `Kind.Binary` |
+| Send many messages in few writes | `Conn.SendMany(io, kind, msgs)` |
+| Frame a message once for many server connections | `FrameServer(h, kind, data)`, then `Conn.SendFramed(io, frames)` on each |
 | Receive a message | `Conn.Recv(a, io)`, which returns a `Message` |
 | Check that the peer is there | `Conn.Ping` |
 | The subprotocol agreed | `Conn.Protocol` |
@@ -97,14 +100,27 @@ The connection copies the limits, and keeps no reference into `Options`.
 
 `websocket.Error` is open, so a `match` on it outside std keeps a `_` arm. A peer's bytes never make a `Conn` panic, and its memory stays within the limits in `Options`.
 
+## Batches and shared frames
+
+`ServerFrame.PayloadLen()` counts payload bytes on the wire, after compression if used. `Len()` includes the frame header too.
+
+A writer that holds many messages for one connection sends them with `SendMany`, and a broadcaster that sends one message to many connections frames it once with `FrameServer` and writes it with `SendFramed`.
+
+- `SendMany(io, kind, msgs)` sends each message as `Send` would, in order, under one hold of the write lock, so no other sender's frame comes between them. The frames are staged in the connection's 16 KiB write buffer, which is written each time it fills and when the batch ends: a batch of short messages is one write, where a `Send` each is one write per message. On the server side a payload over 16 KiB is written uncopied together with what is staged, in one vectored write. The bytes on the wire are those of one `Send` per message.
+- `SendMany` checks every text message before it sends anything: one that is not UTF-8 fails the batch with `Protocol(1007)`, nothing is sent, and the connection stays usable. Its other errors, and a cancel, are `Send`'s.
+- `FrameServer(h, kind, data)` encodes a final, unmasked frame once and returns a `ServerFrame`: a handle on a reference-counted box that holds the frame's bytes. `Clone` makes another handle on the same bytes (no copy), for another connection's queue or task; `Free` ends a handle, and the last one gives the bytes back. A handle holds no loan, so any queue may keep it, and it moves between tasks.
+- `SendFramed(io, frames)` writes frames as they are, in as few writes as `SendMany`. It borrows the handles for the call; the caller frees them after. Only `FrameServer` and `FrameServerDeflated` make a `ServerFrame`, so a caller cannot put other bytes on the wire.
+- A client must mask its frames, so `SendFramed` on a client connection fails with `Protocol(1002)` and sends nothing. An uncompressed frame is valid on every server connection. `FrameServerDeflated` compresses once, as `Send` does on a connection that negotiated permessage-deflate (`Conn.PermessageDeflate`), and `SendFramed` refuses such a frame on any other connection with `Protocol(1002)`, sending nothing.
+- `HeldBytes()` is the heap memory a frame keeps alive until its last handle is freed: its box and its arena's chunks, each at the size of the block the process heap gives it. A queue bounded by memory charges it per message. `ServerFrame.HeldFor(n)` gives the same figure for `FrameServer`'s frame of an `n`-byte payload before the frame is made. For a short payload it is 4,144 bytes; past 4,002 bytes it holds up to 8 KiB more, and past 8,114 bytes whole 64 KiB pages more. These are figures of this implementation, so read them at run time rather than copying them.
+
 ## Memory and cost
 
-The connection's state lives on the heap passed to `Dial` or `Accept`, and is freed by `Close` or `Abandon`. It is about 33 KiB: a 16 KiB read buffer, a 16 KiB write buffer and the limits. `Dial` also puts its request and the resolved addresses in its arena. `Recv` puts each message in the arena you pass, and a fragmented message on the heap until it is whole. `Send`, `Ping` and `Close` allocate nothing. `Send`, `Ping` and `Recv` cost O(n) in the bytes they move, `Dial` costs O(n) in the size of its request and reply heads, and `Accept` O(the request's fields times `protocols`).
+The connection's state lives on the heap passed to `Dial` or `Accept`, and is freed by `Close` or `Abandon`. It is about 33 KiB: a 16 KiB read buffer, a 16 KiB write buffer and the limits. `Dial` also puts its request and the resolved addresses in its arena. `Recv` puts each message in the arena you pass, and a fragmented message on the heap until it is whole. `Send`, `Ping`, `Close`, `SendMany` and `SendFramed` allocate nothing, except the compressed copies of `Send` and `SendMany` on a connection that negotiated permessage-deflate. A `ServerFrame` holds its bytes in an arena of at least 4 KiB on the heap given to `FrameServer`. `Send`, `Ping` and `Recv` cost O(n) in the bytes they move, `Dial` costs O(n) in the size of its request and reply heads, and `Accept` O(the request's fields times `protocols`).
 
 ## Cancellation
 
 - `Recv` can be cancelled without loss: the connection keeps a partly read frame or message, and any reply it owes, and the next `Recv` goes on.
-- `Send` and `Ping` return `Canceled` with nothing sent while they wait for the write lock. A write cancelled part way fails the connection.
+- `Send`, `SendMany`, `SendFramed` and `Ping` return `Canceled` with nothing sent while they wait for the write lock. A write cancelled part way fails the connection, with an unknown prefix of a batch sent.
 - `Dial` cancelled part way releases what it made. `Accept` cancelled part way may have sent part of its reply.
 - `Close` is cancellable and bounded, as above.
 
@@ -301,6 +317,48 @@ Open(h: &Heap, a: &Arena, io: Io, link: str into a): url.Error|websocket.Error!?
 - To dial `wss`, set `o.secure = some(tls.Connector(&cfg))` with a [`tls.Config`](tls.md) that outlives the call.
 - The `Conn` keeps only `h`: `u`, `o` and the arena may go once `Dial` returns.
 
+### A broadcaster's writer
+
+A broadcaster frames each message once and queues a handle on it for every connection; each connection's writer drains its queue into one `SendFramed` call and ends the handles. The last handle's `Free` gives the frame back.
+
+```mk
+// verdict: ok
+// one frame shared by every queue; one write per connection's batch
+import std.websocket
+
+Publish(h: &Heap, text: []u8, queues: mut []HeapList[websocket.ServerFrame]): websocket.Error!void {
+    f := try websocket.FrameServer(h, websocket.Kind.Text, text)
+    for q in mut queues {
+        g := f.Clone()
+        q.Push(h.Alloc(), g) else e {
+            g.Free()
+            f.Free()
+            fail e
+        }
+    }
+    f.Free()
+}
+
+Drain(io: Io, c: &websocket.Conn, queue: mut HeapList[websocket.ServerFrame]): websocket.Error!void {
+    var err: ?websocket.Error = none
+    c.SendFramed(io, queue.Items()) else e {
+        err = some(e)
+    }
+    for queue.Len() > 0 {
+        f := queue.Pop() else {
+            break
+        }
+        f.Free()
+    }
+    if e := err {
+        fail e
+    }
+}
+```
+
+- A queue holds handles, not bytes: a thousand connections share one copy of the frame.
+- `SendMany(io, kind, msgs)` is the same batch for messages a writer holds as bytes; it frames each one as `Send` does.
+
 ## API
 
 <!-- api:begin -->
@@ -403,6 +461,16 @@ the stored failure. On any of them the Conn stays the caller's, in the
 failed state, to Abandon (`onerr c.Abandon()` with
 `try c.Close(io, code, reason)`). Frees the state; allocates nothing.
 
+### `Conn.PermessageDeflate`
+
+```
+export Conn.PermessageDeflate(&self): bool
+```
+
+Whether permessage-deflate (RFC 7692) was negotiated on this
+connection: Send and SendMany compress every message, and SendFramed
+takes FrameServerDeflated's frames. O(1); allocates nothing.
+
 ### `Conn.Ping`
 
 ```
@@ -480,6 +548,61 @@ after it every call but Abandon reports that failure, and a call
 waiting in another task returns it at once. O(data); allocates
 nothing.
 
+### `Conn.SendFramed`
+
+```
+export Conn.SendFramed(&self, io: Io, frames: []ServerFrame): Error!void
+```
+
+- Errors: Error (Canceled, Closed, OutOfMemory, http.NoSecureTransport, net.AddrInUse, net.InvalidAddress, net.MuxClosed(code: u64, app: bool, peer: bool), net.Os(code: i64), net.Refused, net.Reset, net.SecureFailed(why: SecureFailure), net.StreamReset(code: u64), net.Unreachable, net.Unsupported, time.TimedOut, Handshake(status: int), PeerClosed(code: u16), Protocol(code: u16), TooLarge)
+
+Writes frames, each made by FrameServer or FrameServerDeflated, as they
+are, in order, under one hold of the write lock and in as few writes as
+SendMany: a broadcaster's per-connection writer drains its queue of
+shared frames into one call. frames are borrowed for the call only:
+the caller keeps every handle, and frees it (or keeps it for another
+connection) after.
+
+Errors: Protocol(1002) on a client-side connection, whose frames must
+be masked (RFC 6455 5.1), and when a deflated frame is given to a
+connection that did not negotiate permessage-deflate (RFC 7692 6), each
+checked for every frame before anything is sent, which sends nothing
+and leaves the connection usable; otherwise as Send's: Canceled while
+waiting for the write lock sends nothing, and a write interrupted part
+way fails the connection. An empty frames sends nothing. O(total
+bytes): each frame is copied into the write buffer, but one over 16
+KiB, which is written from the frame; allocates nothing.
+
+### `Conn.SendMany`
+
+```
+export Conn.SendMany(&self, io: Io, kind: Kind, msgs: [][]u8): Error!void
+```
+
+- Errors: Error (Canceled, Closed, OutOfMemory, http.NoSecureTransport, net.AddrInUse, net.InvalidAddress, net.MuxClosed(code: u64, app: bool, peer: bool), net.Os(code: i64), net.Refused, net.Reset, net.SecureFailed(why: SecureFailure), net.StreamReset(code: u64), net.Unreachable, net.Unsupported, time.TimedOut, Handshake(status: int), PeerClosed(code: u16), Protocol(code: u16), TooLarge)
+
+Sends each of msgs as one message of kind, in order, each in one frame
+as Send frames it (masked on the client side, compressed when
+permessage-deflate was negotiated), under one hold of the write lock,
+so no other sender's frame comes between them, and in as few writes as
+the connection's 16 KiB write buffer allows: the frames are staged
+there and the buffer is written each time it fills and when the batch
+ends, so a batch of short messages is one write; on the server side a
+payload over 16 KiB is written uncopied together with the staged bytes,
+in one vectored write. The bytes on the wire are those of one Send per
+message.
+
+Errors, for the whole batch, as Send's: Protocol(1007) when any text
+message is not UTF-8, every message checked before anything is sent,
+which sends nothing and leaves the connection usable; Canceled while
+waiting for the write lock, likewise; OutOfMemory for the compressed
+copies, likewise; the connection's net.Error; PeerClosed after the
+peer's Close. A write interrupted part way fails the connection, as a
+Send's does, with an unknown prefix of the batch sent. An empty msgs
+sends nothing. O(total bytes); allocates nothing, but the compressed
+messages on a scratch arena of the connection's heap when
+permessage-deflate was negotiated.
+
 ### `DefaultOptions`
 
 ```
@@ -525,6 +648,36 @@ Every failure of std.websocket: its own four, the connection's
 net.Error (with time.TimedOut for a Close past its limit),
 http.NoSecureTransport for a wss URL with no secure connector, and
 OutOfMemory. It is open: a match on it outside std keeps a `_` arm.
+
+### `FrameServer`
+
+```
+export FrameServer(h: &Heap, kind: Kind, data: []u8): Protocol|OutOfMemory!ServerFrame
+```
+
+- Errors: Protocol(code: u16), OutOfMemory
+
+A ServerFrame holding data as one message of kind, uncompressed, valid
+on every server connection (RFC 7692 lets a connection that negotiated
+permessage-deflate take an uncompressed message too). Errors:
+Protocol(1007) for text that is not UTF-8; OutOfMemory when h cannot
+hold the frame. O(data); allocates one box on h and an arena of at
+least 4 KiB that holds the frame.
+
+### `FrameServerDeflated`
+
+```
+export FrameServerDeflated(h: &Heap, io: Io, kind: Kind, data: []u8): Protocol|OutOfMemory!ServerFrame
+```
+
+- Errors: Protocol(code: u16), OutOfMemory
+
+FrameServer for connections that negotiated permessage-deflate (RFC
+7692): data compressed once, exactly as Send compresses it on such a
+connection, in a frame with RSV1 set, which SendFramed writes only on
+such a connection. io only drives the compressor, which does no I/O.
+Errors as FrameServer's. O(data); allocates as FrameServer, and the
+compressor's scratch on h, freed before it returns.
 
 ### `Handshake`
 
@@ -617,6 +770,96 @@ RFC 6455 forbids. code is the close status the connection sent, or
 would send, for it: 1002 for a malformed or unexpected frame, 1007 for
 text that is not UTF-8, 1008 for a peer that pings faster than its
 pongs can be sent.
+
+### `ServerFrame`
+
+```
+export linear struct ServerFrame
+```
+
+A server-side data frame (final, unmasked), its header and payload
+encoded once by FrameServer or FrameServerDeflated, which
+Conn.SendFramed writes as it is on any number of server connections: a
+broadcaster frames a message once instead of once per connection.
+Immutable, and made only by those two functions, so SendFramed writes
+only frames std encoded and a caller can put no other bytes on the
+wire.
+
+Ownership: a handle on a reference-counted box (a mem.FrozenArena)
+that holds the frame's bytes in an arena of its own on the heap it was
+made with. Clone makes another handle on the same bytes (one atomic
+increment, no copy), for another connection's queue; Free ends a
+handle, and the last Free gives the box and its arena back, on
+whichever task frees last. A handle holds no loan: a queue on any heap
+may keep it, it moves to another task (Send) and is shared by &
+(Share). No slice of the frame's bytes leaves std.websocket, so none
+outlives the last handle. Linear: end every handle with Free.
+
+### `ServerFrame.Clone`
+
+```
+export ServerFrame.Clone(&self): ServerFrame
+```
+
+Another handle on the same frame, for another connection's queue or
+task. The count's overflow panics with code 1. O(1); allocates
+nothing.
+
+### `ServerFrame.Deflated`
+
+```
+export ServerFrame.Deflated(&self): bool
+```
+
+Whether the frame's payload is compressed (FrameServerDeflated, RSV1
+set). O(1).
+
+### `ServerFrame.Free`
+
+```
+export ServerFrame.Free(self)
+```
+
+Ends this handle; the last one frees the frame's box and arena. O(1),
+O(the arena's chunks) for the last; allocates nothing.
+
+### `ServerFrame.HeldBytes`
+
+```
+export ServerFrame.HeldBytes(&self): int
+```
+
+The heap memory the frame keeps alive until its last handle is freed:
+its box and its arena's chunks, each at the size of the block the
+process heap gives it (a small block's size class, a large one's whole
+64 KiB pages, a huge one's committed pages with the 64 KiB before them),
+so a queue bounded by memory charges what it holds. For a 2-byte text
+payload that is 4,144 bytes: a 48-byte box and the arena's first chunk
+of 4 KiB. Every handle gives the same figure: Clone adds nothing, and
+the frame is the same box. A figure of this implementation, which
+changes when the heap's or the arena's sizes do: read it, never copy
+it. O(the arena's chunks, one or two); allocates nothing.
+
+### `ServerFrame.HeldFor`
+
+```
+export ServerFrame.HeldFor(n: int): int
+```
+
+What HeldBytes gives for the frame FrameServer makes of a payload of n
+bytes, computed from n alone before anything is allocated, so a
+broadcaster can refuse a message its queues cannot take before framing
+it. For FrameServerDeflated's frame, n is the compressed payload's
+length, which only the compression gives: read that frame's HeldBytes.
+O(1); allocates nothing.
+
+### `ServerFrame.Len`
+
+```
+export ServerFrame.Len(&self): int
+```
+
+The frame's length on the wire, header and payload. O(1).
 
 ### `TooLarge`
 

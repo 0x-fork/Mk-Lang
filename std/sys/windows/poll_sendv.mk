@@ -14,30 +14,20 @@ import std.raw
 // MaxSendVBufs caps the stack WSABUF batch per WSASend call.
 const MaxSendVBufs: int = 64
 
-// SubmitSendV issues an overlapped WSASend for op (OpSendV): op.buf points to
-// op.len (base, len) u64 pairs live until completion; Winsock captures the
-// stack WSABUF array before WSASend returns.
-SubmitSendV(op: *Op, o: *u8): bool {
-    unsafe "op is the caller's pending operation; op.buf holds op.len (base, len) u64 pairs" {
-        if !WinsockReady() {
-            (*op).res = FailWith(core.SysErr.Other)
-            return false
-        }
-        var nbufs := (*op).len
-        if nbufs <= 0 {
-            (*op).res = Ok(0)
-            return false
-        }
-        if nbufs > MaxSendVBufs {
-            nbufs = MaxSendVBufs
-        }
-        var wb: [128]u64 = [0; 128]
-        var total := 0
-        var used := 0
-        iov := raw.PtrCast[u8, u64]((*op).buf)
-        for i in 0..nbufs {
-            base := raw.Read(raw.Offset(iov, i * 2))
-            blen := raw.Read(raw.Offset(iov, i * 2 + 1))
+// BuildWsaBufs packs up to MaxSendVBufs (base, len) u64 pairs from iov into
+// wb, clipping total bytes to MaxIo, and returns the count of non-empty WSABUFs.
+BuildWsaBufs(iov: *u8, nbufs: int, wb: mut [128]u64): int {
+    var lim := nbufs
+    if lim > MaxSendVBufs {
+        lim = MaxSendVBufs
+    }
+    var total := 0
+    var used := 0
+    unsafe "iov holds at least lim (base, len) u64 pairs" {
+        p := raw.PtrCast[u8, u64](iov)
+        for i in 0..lim {
+            base := raw.Read(raw.Offset(p, i * 2))
+            blen := raw.Read(raw.Offset(p, i * 2 + 1))
             if blen == 0 {
                 continue
             }
@@ -56,6 +46,25 @@ SubmitSendV(op: *Op, o: *u8): bool {
                 break
             }
         }
+    }
+    return used
+}
+
+// SubmitSendV issues an overlapped WSASend for op (OpSendV): op.buf points to
+// op.len (base, len) u64 pairs live until completion; Winsock captures the
+// stack WSABUF array before WSASend returns.
+SubmitSendV(op: *Op, o: *u8): bool {
+    unsafe "op is the caller's pending operation; op.buf holds op.len (base, len) u64 pairs" {
+        if !WinsockReady() {
+            (*op).res = FailWith(core.SysErr.Other)
+            return false
+        }
+        if (*op).len <= 0 {
+            (*op).res = Ok(0)
+            return false
+        }
+        var wb: [128]u64 = [0; 128]
+        used := BuildWsaBufs((*op).buf, (*op).len, mut wb)
         if used == 0 {
             (*op).res = Ok(0)
             return false

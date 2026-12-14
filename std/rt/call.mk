@@ -454,6 +454,8 @@ SockOptJob(a: *core.IoCallArgs) {
             // The close of a socket set to reset skips the shutdown
             // (HandleRec.abort); the job runs on the owner's task.
             (*Rec((*a).h)).abort = w.b == 1 && w.c == 0
+        } else if r.err == core.SysErr.None && Target.os == Os.Windows && w.a == core.IoSockSendBuffer {
+            (*Rec((*a).h)).no_sendbuf = w.b == 0
         }
         Set(a, r)
     }

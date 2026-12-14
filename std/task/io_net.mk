@@ -19,6 +19,10 @@ import std.sys
 // MaxChunk bounds one recv or send: WSARecv and WSASend take a u32 length,
 // and a larger buffer is a partial transfer, which the caller repeats.
 const MaxChunk: int = 0x4000_0000
+// RecvNowMin restricts the non-blocking SocketRecvNow fast-path to
+// larger/body receives so small header reads on idle keep-alive sockets do not
+// pay EWOULDBLOCK/EAGAIN before submitting to the poller.
+const RecvNowMin: int = 16384
 
 /// Cancellable: an operation on io registers its wait on the running task's
 /// inner scope: io is not masked, or the inner scope is past the
@@ -220,10 +224,36 @@ NativeSend(io: Io, h: uint, data: []u8): core.IoResult {
 // returns only after that, so the caller's slice outlives the operation.
 Transfer(io: Io, kind: u32, h: uint, p: *u8, n: int): core.IoResult {
     r := rt.Rec(h)
+    len := if n > MaxChunk { MaxChunk } else { n }
     unsafe "h is a live socket record" {
+        if (Target.os == Os.Windows || Target.os == Os.Linux) && kind == sys.OpRecv && len >= RecvNowMin && sys.SkipSockets() {
+            res := sys.SocketRecvNow((*r).os, p, len)
+            if res.err != core.SysErr.None {
+                CoopCheckFromTask()
+                if Target.os == Os.Windows && res.os == 10058 {
+                    return NoErr(0)
+                }
+                return rt.IoOf(res)
+            }
+            if res.value >= 0 {
+                CoopCheckFromTask()
+                return NoErr(res.value)
+            }
+        }
+        if Target.os == Os.Linux && kind == sys.OpSend && sys.SkipSockets() && !(*r).no_sendbuf {
+            res := sys.SocketSendNow((*r).os, p, len)
+            if res.err != core.SysErr.None {
+                CoopCheckFromTask()
+                return rt.IoOf(res)
+            }
+            if res.value >= 0 {
+                CoopCheckFromTask()
+                return NoErr(res.value)
+            }
+        }
         var op := sys.NewOp(kind, (*r).os)
         op.buf = p
-        op.len = if n > MaxChunk { MaxChunk } else { n }
+        op.len = len
         if Target.os == Os.Windows {
             return PortTransfer(io, h, mut op)
         }

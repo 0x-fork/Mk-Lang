@@ -1045,3 +1045,20 @@ test "a frame on the evaluation's arena gives its own chunks back at compile tim
     defer ar.Free()
     Assert(TaFrameHeld(&ar) == want)
 }
+
+test "BytesUninit allocates zero-free writable byte slices including large line-aligned ones" (sys: &System) {
+    var ar := try Arena.New(sys.heap)
+    defer ar.Free()
+    empty := try ar.BytesUninit(0)
+    Assert(empty.Len() == 0)
+    small := try ar.BytesUninit(37)
+    Assert(small.Len() == 37)
+    for i in 0..small.Len() {
+        small[i] = Trunc[u8](i)
+    }
+    big := try ar.BytesUninit(16_384)
+    Assert(big.Len() == 16_384)
+    big[0] = 0xAB
+    big[16_383] = 0xCD
+    Assert(small[0] == 0 && small[36] == 36 && big[0] == 0xAB && big[16_383] == 0xCD)
+}

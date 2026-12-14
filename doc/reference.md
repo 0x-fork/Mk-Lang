@@ -12925,6 +12925,11 @@ enum Signal {
     Hangup
 }
 
+enum StdStream {
+    Stdout
+    Stderr
+}
+
 error NotFound
 error Denied
 error TooLarge
@@ -12932,6 +12937,7 @@ error Os(code: i64)
 error Unsupported
 type Error = NotFound | Denied | TooLarge | Os | Canceled | OutOfMemory | Unsupported
 proc.Run(a: &Arena, io: Io, args: []str, input: []u8, limit: int): proc.Error!Output from a
+proc.Executable(a: &Arena, io: Io): proc.Error!str from a
 proc.Supervise[E](sys: &System, workers: int, l: &net.Listener, const worker: fn(&System, &net.Listener): E!void): E|proc.Error!void
 proc.IsWorker(sys: &System): bool
 proc.Pipe(io: Io): proc.Error!(r: PipeReader, w: PipeWriter)
@@ -12948,6 +12954,8 @@ Child.Signal(&self, s: Signal): proc.Error!void
 Child.Kill(&self): proc.Error!void
 Child.Pid(&self): i64
 Child.Detach(self)
+StdStream.Write(self, io: Io, data: []u8): WriteError!void
+StdStream.Line(self, io: Io, text: str): WriteError|OutOfMemory!void
 // Provisional: Pty and Command.terminal
 Pty.Open(io: Io, cols: int, rows: int): proc.Error!Pty
 Pty.Resize(&self, io: Io, cols: int, rows: int): proc.Error!void
@@ -13502,6 +13510,8 @@ FrozenArena[Root].Clone(&self): FrozenArena[Root]
 FrozenArena[Root].With[S, C](&self, side: S, ctx: mut C, const f: fn(v: &Root, side: S, ctx: mut C) *ctx into ctx) *ctx into ctx
 FrozenArena[Root].WithView[A, U: Plain, S, C](&self, arg: A, const make: fn(v: &Root, arg: A): U from v, arg, side: S, ctx: mut C, const f: fn(u: &U, side: S, ctx: mut C) *ctx into ctx) *ctx into ctx
 FrozenArena[Root].Free(self): bool
+FrozenArena[Root].HeldBy(&self, block: fn(int, int): int): int
+FrozenArena[Root].HeldForSlice(n: int, block: fn(int, int): int): int
 
 // std.coll
 SmallList[T, N].New(a: &Arena): SmallList[T, N]
@@ -14340,7 +14350,8 @@ struct OpEvent {
 error Sqlite(code: i32)
 error Busy
 error Misuse
-type Error = Sqlite | Busy | Misuse | OutOfMemory | Canceled
+error Interrupted
+type Error = Sqlite | Busy | Misuse | OutOfMemory | Canceled | Interrupted
 sqlite.Open(a: &Arena, io: Io, path: str): sqlite.Error!Db
 Db.Prepare(&self, a: &Arena, io: Io, sql: str): sqlite.Error!Stmt from self, a
 Db.Exec(&self, io: Io, sql: str): sqlite.Error!void
@@ -14350,6 +14361,9 @@ Db.Commit(&self, io: Io): sqlite.Error!void
 Db.Rollback(&self, io: Io): sqlite.Error!void
 Db.SetBusyTimeout(&self, io: Io, millis: i32): sqlite.Error!void
 Db.EnableWal(&self, io: Io, sync: SyncMode): sqlite.Error!void
+Db.Interrupt(&self)
+Db.SetTimeLimit(&self, limit: time.Duration)
+Db.SetStepLimit(&self, steps: i64)
 Db.Changes(&self): i64
 Db.LastInsertRowId(&self): i64
 Db.Close(self)

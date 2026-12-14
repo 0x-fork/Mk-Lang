@@ -197,9 +197,9 @@ test "Matches compares a literal segment with the path's segment percent-decoded
 test "GrowFor never commits more than the bytes still to come" (sys: &System) {
     var ar := try Arena.New(sys.heap)
     defer ar.Free()
-    b0 := try GrowFor(&ar, "".AsBytes(), 65000)
+    b0 := try GrowFor(&ar, "".AsBytes(), 200000)
     Assert(b0.Len() == BodyStep)
-    b1 := try GrowFor(&ar, b0[..], 65000 - BodyStep)
+    b1 := try GrowFor(&ar, b0[..], 200000 - BodyStep)
     Assert(b1.Len() == 2 * BodyStep)
     b2 := try GrowFor(&ar, b1[0..10], 5)
     Assert(b2.Len() == 15)

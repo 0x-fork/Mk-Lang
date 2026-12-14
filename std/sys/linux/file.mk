@@ -194,6 +194,18 @@ export WriteOnce(h: uint, data: []u8, pos: i64): OsResult {
     return if IsErr(r) { IoFail(h, OpWrite, i64(-r)) } else { Ok(i64(r)) }
 }
 
+/// ReadAtDirect reads up to buf.Len() bytes of h at pos >= 0 directly on the
+/// calling thread, retrying EINTR. O(1) system calls; allocates nothing.
+export ReadAtDirect(h: uint, buf: mut []u8, pos: i64): OsResult {
+    return ReadSync(h, buf, pos)
+}
+
+/// WriteAtDirect writes up to data.Len() bytes of h at pos >= 0 directly on
+/// the calling thread, retrying EINTR. O(1) system calls; allocates nothing.
+export WriteAtDirect(h: uint, data: []u8, pos: i64): OsResult {
+    return WriteSync(h, data, pos)
+}
+
 // OpenFlags is open(2)'s flags for an open entry's mode (core.IoOpenOptions
 // for the options form), close-on-exec always; OpenPerm the mode bits a
 // file it creates gets (less the umask). The ring's OPENAT uses both, so

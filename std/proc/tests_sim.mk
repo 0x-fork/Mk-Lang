@@ -219,6 +219,33 @@ test "Sim: a Recorder answers Unsupported for Spawn by name and by path, Pipe, P
     SmOk(bad.Load())
 }
 
+test "Sim: Executable is Unsupported under a Sim and a Recorder, and an empty args[0] under a Sim starts the simulated child, which echoes, seeds 1 to 3" (sys: &System) {
+    var self: [2]str = ["", "x"]
+    for seed in 1..4 {
+        var s := SmNew(sys.arena, seed)
+        io := s.Io()
+        var got := ""
+        _ = Executable(sys.arena, io) else e {
+            got = PtName(e)
+        }
+        Assert(PtSame(got, "Unsupported"))
+        out := Run(sys.arena, io, &self, b"echoed", 100).Must()
+        Assert(out.code == 0 && SpText(out.stdout, "echoed") && out.stderr.Len() == 0)
+        s.Free()
+    }
+    var rec := sim.Recorder.New(sys.io) else {
+        Assert(false)
+        return
+    }
+    var got := ""
+    _ = Executable(sys.arena, rec.Io()) else e {
+        got = PtName(e)
+    }
+    Assert(PtSame(got, "Unsupported"))
+    Assert(PtSame(PtName(SmRun(sys.arena, rec.Io(), &self, b"")), "Unsupported"))
+    rec.Free()
+}
+
 test "Sim: a child is cat: what is written to its stdin comes back on its stdout, stderr ends with it, and Wait gives 0 once stdin closes, by name and by path, seeds 1 to 3" (sys: &System) {
     var by_name: [2]str = [SmName(), "x"]
     var by_path: [2]str = [sys.args[0], "x"]

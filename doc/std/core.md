@@ -66,6 +66,7 @@ An `Arena` hands out memory that is freed all at once. It is a linear bump alloc
 | `Arena.NewIn(a.Alloc())` | A frame: a child arena whose chunks come from `a` itself and go back to it when it ends, last in first out ([a frame per call](#a-frame-per-call)) |
 | `a.Put(x)` | Moves `x` into the arena and returns it `mut`; on `OutOfMemory` the caller keeps `x` |
 | `a.Slice[T](n)` | `n` zeroed elements of a zero-valid `T` (E0701 otherwise); a negative `n` panics (code 8) |
+| `a.BytesUninit(n)` | `n` writable bytes. At run time they can contain old data. Write every byte you use before reading it or passing it on. A negative count panics (code 8) |
 | `a.SliceAligned[T](n, align)` | The same, with the first element at a multiple of `align` bytes, or of `T`'s alignment when that is larger |
 | `a.Dup(s)` | A copy of `s`; `""` allocates nothing |
 | `a.Fmt(f, args)` | A formatted `str`, with `Print`'s holes and specs |

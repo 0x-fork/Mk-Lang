@@ -8,7 +8,8 @@
 //
 // What: mem.FrozenArena[Root: Share], a reference-counted value built in
 // an arena of its own and frozen after the build: New, Next, Clone, With,
-// WithView and Free.
+// WithView and Free, and HeldBy and HeldForSlice, what the box and its
+// arena hold.
 //
 // How: one box on the heap holds an atomic count, the Heap's address (the
 // process heap is static), a core.HeapArena on that Heap, and the value.
@@ -197,6 +198,31 @@ export FrozenArena[Root].Free(self): bool {
     return true
 }
 
+/// What the box and its arena hold, as block gives it for each of their
+/// allocations from the bytes asked of the heap and the alignment: the box
+/// (its count, the Heap's address, the arena and the value), then every
+/// chunk of the arena (4 KiB or more each). With block(size, align) =
+/// size it is the bytes asked; a module that knows the heap's block sizes
+/// passes them (std.websocket's ServerFrame.HeldBytes), so a queue bounded
+/// by memory charges what a handle keeps alive. Every handle on the box
+/// gives the same figure, and it never changes: nothing allocates in the
+/// arena after the build, and no block is resized. O(the arena's chunks);
+/// allocates nothing.
+export FrozenArena[Root].HeldBy(&self, block: fn(int, int): int): int {
+    p := self.ptr
+    return block(core.SizeOfT[ArenaBox[Root]](), core.AlignOfT[ArenaBox[Root]]()) + core.ArenaHeldBy(ArenaFrozenAt(p), block)
+}
+
+/// What HeldBy(block) gives, computed before anything is allocated, for a
+/// box whose build makes one Slice[u8] of n bytes in its arena and nothing
+/// else (an encoded message, a frame), on a hosted target: the box, the
+/// arena's first chunk, and when the slice does not fit there the chunk it
+/// takes. For a bound checked before the value is built. O(1); allocates
+/// nothing.
+export FrozenArena[Root].HeldForSlice(n: int, block: fn(int, int): int): int {
+    return block(core.SizeOfT[ArenaBox[Root]](), core.AlignOfT[ArenaBox[Root]]()) + core.ArenaHeldForSlice(n, block)
+}
+
 // MaxArenaCount is the largest count; Clone of a box at it would wrap.
 const MaxArenaCount: i64 = 9223372036854775807
 
@@ -270,6 +296,16 @@ ArenaHeapAt[Root](p: *ArenaBox[Root]): &Heap {
 
 ArenaAt[Root](p: *ArenaBox[Root]): &Arena {
     unsafe "p is the live box New or Next is filling; only build allocates in its arena, before the first handle exists" {
+        return (*p).arena.Arena()
+    }
+}
+
+// ArenaFrozenAt is the arena of the live box at p after its build, for
+// HeldBy, which reads only its chunk list: nothing changes the list from
+// the end of the build to the last Free, so any handle may read it on any
+// task.
+ArenaFrozenAt[Root](p: *ArenaBox[Root]): &Arena {
+    unsafe "p is the live box a handle keeps alive; after the build its arena's chunk list is only read, until the last Free" {
         return (*p).arena.Arena()
     }
 }

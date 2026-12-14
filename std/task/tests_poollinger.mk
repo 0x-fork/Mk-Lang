@@ -120,7 +120,7 @@ test "RT-Os-PoolSpin-Burst 4 tasks x 5,000 back-to-back quick jobs, every result
     }
 }
 
-test "RT-Pool-SpinCap 8 tasks x 2,000 back-to-back quick jobs, every result right, never more than one pool thread spinning at once" (sys: &System) {
+test "RT-Pool-SpinCap 8 tasks x 2,000 back-to-back quick jobs, every result right, concurrent spinners stay within PoolSpinCap" (sys: &System) {
     bad := raw.Atomic[u32].New(0)
     scope s := sys.io.Scope() {
         for k in 0..8 {
@@ -132,7 +132,7 @@ test "RT-Pool-SpinCap 8 tasks x 2,000 back-to-back quick jobs, every result righ
     unsafe "the TaskState page Start mapped, which lives until exit" {
         // Edge: none needed; the scope's join orders the pool threads'
         // counts before these loads, and the jobs are done.
-        Assert((*st).pspin_max.Load() <= 1)
+        Assert((*st).pspin_max.Load() <= PoolSpinCap(st))
     }
 }
 

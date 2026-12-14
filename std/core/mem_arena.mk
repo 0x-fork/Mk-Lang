@@ -706,6 +706,20 @@ export Arena.Put[T](&self, x: T into self): OutOfMemory!mut T from self {
     return SlotMut(q, 0) // in the arena, which outlives the loan on self
 }
 
+ArenaBumpSlice(hdr: *ArenaHdr, bytes: int, align: int): OutOfMemory!*u8 {
+    var p := raw.Null[u8]()
+    if bytes >= LargeSlice && align <= ChunkAlign && IsLine(hdr) {
+        p = BumpLine(hdr, bytes)
+    }
+    if raw.IsNull(p) {
+        p = Bump(hdr, bytes, align)
+    }
+    if raw.IsNull(p) {
+        fail OutOfMemory
+    }
+    return p
+}
+
 /// A writable slice of n zero-filled elements in the arena. T must be
 /// zero-valid, a type for which all-zero bytes are a valid value (E0701
 /// otherwise), and n < 0 panics (code 8). OutOfMemory when no chunk can be had,
@@ -720,18 +734,24 @@ export Arena.Slice[T](&self, n: int): OutOfMemory!mut []T {
         fail OutOfMemory
     }
     bytes := n * size
-    var p := raw.Null[u8]()
-    if bytes >= LargeSlice && AlignOfT[T]() <= ChunkAlign && IsLine(self.hdr) {
-        p = BumpLine(self.hdr, bytes)
-    }
-    if raw.IsNull(p) {
-        p = Bump(self.hdr, bytes, AlignOfT[T]())
-    }
-    if raw.IsNull(p) {
-        fail OutOfMemory
-    }
+    p := try ArenaBumpSlice(self.hdr, bytes, AlignOfT[T]())
     ZeroBytes(p, bytes) // T is zero-valid (check)
     return SlotViewMut(BytesAs[T](p), n)
+}
+
+/// A writable slice of n uninitialized bytes in the arena; contents are
+/// indeterminate (every byte pattern is a valid u8). Panics (code 8) when
+/// n < 0; fails with OutOfMemory when no chunk can be had. O(1); allocates
+/// n bytes without zero-filling at runtime.
+export Arena.BytesUninit(&self, n: int): OutOfMemory!mut []u8 {
+    if n < 0 {
+        raw.Fail(8, "Arena.BytesUninit: negative count")
+    }
+    p := try ArenaBumpSlice(self.hdr, n, 1)
+    if Evaluating() {
+        ZeroBytes(p, n)
+    }
+    return SlotViewMut(p, n)
 }
 
 /// As Slice, with the first element at a multiple of align bytes (or of
@@ -965,6 +985,57 @@ export ArenaHeld(a: &Arena): int {
         }
     }
     return n
+}
+
+/// What a's chunks hold in their source, as block(size, align) gives it
+/// for each chunk, asked of the source as size bytes at align (its record
+/// and, in the first, the header included): for std's figures of what an
+/// arena holds by the source's own block sizes (std.mem's
+/// FrozenArena.HeldBy). A chunk is never resized, so what it was asked is
+/// what it holds. Internal to std: the chunk layout is not a public fact.
+/// O(chunks).
+export ArenaHeldBy(a: &Arena, block: fn(int, int): int): int {
+    var n := 0
+    unsafe "hdr is this arena's live header, alive while a is" {
+        h := a.hdr
+        var c := (*h).chunks
+        for !raw.IsNull(c) {
+            align := if ChunkShift(c) != 0 { 1 << ChunkShift(c) } else { ChunkSrc(h) }
+            n += block((*c).size & SizeMask(), align)
+            c = (*c).prev
+        }
+    }
+    return n
+}
+
+/// What ArenaHeldBy gives, with block(size, align) for what a request of
+/// size bytes at align takes, for a new arena on a Heap
+/// (Arena.New natively, HeapArena) whose one allocation is a Slice[u8] of
+/// n bytes: its first chunk (FirstChunk, holding the header) and, when the
+/// slice does not fit there, the chunk BumpSlow takes for it, one of the
+/// next size or one of the slice's own. For std's predictions of what a
+/// one-buffer arena holds (std.mem's FrozenArena.HeldForSlice); a test of
+/// std.websocket checks it against ArenaHeldBy for every edge of the rules
+/// it follows (Bump, BumpLine and BumpSlow's). Internal to std. O(1).
+export ArenaHeldForSlice(n: int, block: fn(int, int): int): int {
+    first := block(FirstChunk, LineAlign)
+    room := FirstChunk - HdrRoom()
+    var own := SizeOf[Chunk]()
+    var fits := n <= room
+    if n >= LargeSlice {
+        // BumpLine: the slice starts on a line, its own chunk's record is a
+        // line, and a chunk of the next size starts it a line in.
+        own = LineAlign
+        fits = n <= room - (AlignUp(LineSkew, LineAlign) - LineSkew)
+    }
+    if fits {
+        return first
+    }
+    next := FirstChunk * 2
+    if n > next / 2 || n > next - own {
+        return first + block(own + n, LineAlign)
+    }
+    return first + block(next, LineAlign)
 }
 
 /// An arena on a Heap that may move to another task, for std's own tasks

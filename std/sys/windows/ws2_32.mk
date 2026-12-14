@@ -299,8 +299,8 @@ AllProvidersIfs(p: *u8): bool {
     }
 }
 
-// SkipSockets reports the IFS check's result.
-SkipSockets(): bool {
+/// SkipSockets reports the IFS check's result.
+export SkipSockets(): bool {
     return Get64(WsPage(), WsSkipSockets * 8) == 1
 }
 

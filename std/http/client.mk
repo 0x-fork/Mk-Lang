@@ -53,6 +53,7 @@ export linear mut view struct Client {
     limits: ClientLimits
     slots: Pair[Pair[Pair[Pair[Slot]]]]
     extra_slots: raw.Atomic[*SlotSlab]
+    high_water: raw.Atomic[u32]
     pool_lock: Mutex[u8]
     mux: Pair[Pair[Pair[Pair[MuxSlot]]]]
     mux_dial: Mutex[int]
@@ -68,9 +69,9 @@ export linear mut view struct Client {
 /// idle_connections above 16) allocate their extra slab lazily on first use.
 export Client.New(h: &Heap, l: ClientLimits): Client from h, l {
     return Client(heap: h, limits: l, slots: NewSlots(), extra_slots: raw.Atomic[*SlotSlab].New(raw.Null[SlotSlab]()),
-        pool_lock: Mutex[u8].New(0), mux: NewMuxSlots(), mux_dial: Mutex[int].New(0), drive_wake: sync.Notify.New(),
-        drive_stop: raw.Atomic[u32].New(0), drive_active: raw.Atomic[u32].New(0), drive_ready: sync.Notify.New(),
-        h3_state: raw.Atomic[*H3ClientState].New(raw.Null[H3ClientState]()))
+        high_water: raw.Atomic[u32].New(0), pool_lock: Mutex[u8].New(0), mux: NewMuxSlots(), mux_dial: Mutex[int].New(0),
+        drive_wake: sync.Notify.New(), drive_stop: raw.Atomic[u32].New(0), drive_active: raw.Atomic[u32].New(0),
+        drive_ready: sync.Notify.New(), h3_state: raw.Atomic[*H3ClientState].New(raw.Null[H3ClientState]()))
 }
 
 /// Releases the client: every idle connection is closed without speaking
@@ -78,7 +79,7 @@ export Client.New(h: &Heap, l: ClientLimits): Client from h, l {
 /// Exchange borrows the client, so none can be open here. Never blocks or
 /// fails. O(idle connections); allocates nothing.
 export Client.Close(self) {
-    Client(heap, limits: _, slots, extra_slots, pool_lock: _, mux, mux_dial: _, drive_wake: _, drive_stop: _, drive_active: _, drive_ready: _, h3_state) := self
+    Client(heap, limits: _, slots, extra_slots, high_water: _, pool_lock: _, mux, mux_dial: _, drive_wake: _, drive_stop: _, drive_active: _, drive_ready: _, h3_state) := self
     FreeSlots(slots)
     es := extra_slots.Load()
     if !raw.IsNull(es) {
@@ -373,6 +374,8 @@ Client.SendH1(&self, a: &Arena, io: Io, method: str, u: &url.Url, headers: []Hea
                 }
                 DropConn(Replace(mut sg.Mut().conn, some(c)))
                 sg.Mut().key = key
+                sl.key_hash.Store(OriginHash(&key))
+                sl.has_conn.Store(1)
                 sg.Unlock()
             }
             var pg := lm.Lock(io.NoCancel()) else {
@@ -414,6 +417,8 @@ Client.AttachH1ToSlot(&self, io: Io, lm: &Mutex[Line], slot_idx: int, key: Origi
         defer sg.Unlock()
         DropConn(Replace(mut sg.Mut().conn, some(c)))
         sg.Mut().key = key
+        sl.key_hash.Store(OriginHash(&key))
+        sl.has_conn.Store(1)
     }
     var pg := lm.Lock(io.NoCancel()) else {
         Panic("http.Client: a NoCancel lock was cancelled")
@@ -516,9 +521,10 @@ Client.Exchange(&self, a: &Arena into lm, io: Io, lm: &Mutex[Line] into a, key: 
     return Exchange(status: h.status, headers: hs, client: self, carrier: Carrier.H1(m: lm), version: ver, reader: rd, io: io, key: key)
 }
 
-// NewLineIn puts an empty Line under its Mutex in a.
+// NewLineIn puts an empty Line (with an uninitialized LineBuf read buffer) under its Mutex in a.
 NewLineIn(a: &Arena): OutOfMemory!&Mutex[Line] from a {
-    m := Mutex[Line].New(NewLine())
+    rb := try AllocLineBuf(a)
+    m := Mutex[Line].New(NewLine(rb))
     p := PutLine(a, m) else {
         DropLine(m.Into())
         fail OutOfMemory

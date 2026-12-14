@@ -10,8 +10,8 @@
 import std.core
 
 /// The program or its directory was not found: no program at args[0],
-/// args or args[0] is empty, or dir names no directory (Command.dir is
-/// missing or not a directory).
+/// args is empty, or dir names no directory (Command.dir is missing or not
+/// a directory).
 export error NotFound
 /// The OS refused to start the program.
 export error Denied

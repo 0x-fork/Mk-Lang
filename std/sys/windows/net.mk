@@ -20,14 +20,24 @@ const Ipv6V6Only: i32 = 27
 
 // AttachSocket associates s with the port; skip-on-success only when safe
 // for sockets, so a synchronous success posts nothing exactly when
-// PollSubmit returns false for it.
+// PollSubmit returns false for it. Enables non-blocking mode (FIONBIO) so
+// non-overlapped fast-path sends and receives return WSAEWOULDBLOCK immediately.
 AttachSocket(s: uint): bool {
-    unsafe "a kernel32 call that passes no memory, only values and handles" {
+    unsafe "kernel32 and WSAIoctl with no overlapped (synchronous)" {
         if CreateIoCompletionPort(s, Port(), 0, 0) == 0 {
             return false
         }
         if SkipSockets() {
-            return SetFileCompletionNotificationModes(s, SkipModes) != 0
+            if SetFileCompletionNotificationModes(s, SkipModes) == 0 {
+                return false
+            }
+        }
+        var one: u32 = 1
+        var got: u32 = 0
+        f := raw.Read(raw.PtrCast[u64, fn(uint, u32, *u8, u32, *u8, u32, *u32, *u8, *u8): i32](WsFn(WsIoctl)))
+        if f(s, FionBio, raw.PtrCast[u32, u8](raw.OfMut(mut one)), 4, raw.Null[u8](), 0,
+            raw.OfMut(mut got), raw.Null[u8](), raw.Null[u8]()) != 0 {
+            return false
         }
     }
     return true
@@ -121,10 +131,105 @@ export SocketOpenUdp(family: u16): OsResult {
 
 // SioUdpConnReset is SIO_UDP_CONNRESET (_WSAIOW(IOC_VENDOR, 12)).
 const SioUdpConnReset: u32 = 0x9800_000C
-// FionBio is FIONBIO (_IOW('f', 126, u_long)) for non-blocking TryRecvFrom.
+// FionBio is FIONBIO (_IOW('f', 126, u_long)) for non-blocking TryRecvFrom and SocketRecvNow.
 const FionBio: u32 = 0x8004_667E
 const WsaeWouldBlock: u32 = 10035
 const WsaeMsgSizeNow: u32 = 10040
+
+/// SocketRecvNow performs a non-blocking non-overlapped WSARecv on h:
+/// returns the byte count (0 on EOF), or -1 with err None when nothing
+/// is queued (WSAEWOULDBLOCK). O(1) system calls; allocates nothing.
+export SocketRecvNow(h: uint, buf: *u8, len: int): OsResult {
+    if !WinsockReady() {
+        return FailWith(core.SysErr.Other)
+    }
+    var n := len
+    if n > 0x7FFF_FFFF {
+        n = 0x7FFF_FFFF
+    }
+    if n < 0 {
+        n = 0
+    }
+    var count: u32 = 0
+    var flags: u32 = 0
+    unsafe "buf holds n bytes; non-overlapped WSARecv on FIONBIO socket" {
+        var wb: [2]u64 = [Trunc[u64](n), u64(raw.Addr(buf))]
+        bufs := raw.PtrCast[u64, u8](raw.Data(&wb))
+        f := raw.Read(raw.PtrCast[u64, fn(uint, *u8, u32, *u32, *u32, *u8, *u8): i32](WsFn(WsRecv)))
+        r := f(h, bufs, 1, raw.OfMut(mut count), raw.OfMut(mut flags), raw.Null[u8](), raw.Null[u8]())
+        if r == 0 {
+            return Ok(i64(count))
+        }
+        e := WsaError()
+        if e == WsaeWouldBlock {
+            return Ok(-1)
+        }
+        return Fail(e)
+    }
+}
+
+/// SocketSendNow performs a non-blocking non-overlapped WSASend on h:
+/// returns the sent byte count, -1 with err None when the send buffer is full
+/// (WSAEWOULDBLOCK), or Fail(e) otherwise. O(1) system calls; allocates nothing.
+export SocketSendNow(h: uint, buf: *u8, len: int): OsResult {
+    if !WinsockReady() {
+        return FailWith(core.SysErr.Other)
+    }
+    var n := len
+    if n > MaxIo {
+        n = MaxIo
+    }
+    if n <= 0 {
+        return Ok(0)
+    }
+    var count: u32 = 0
+    unsafe "buf holds n bytes; non-overlapped WSASend on FIONBIO socket" {
+        var wb: [2]u64 = [Trunc[u64](n), u64(raw.Addr(buf))]
+        bufs := raw.PtrCast[u64, u8](raw.Data(&wb))
+        f := raw.Read(raw.PtrCast[u64, fn(uint, *u8, u32, *u32, u32, *u8, *u8): i32](WsFn(WsSend)))
+        r := f(h, bufs, 1, raw.OfMut(mut count), 0, raw.Null[u8](), raw.Null[u8]())
+        if r == 0 {
+            return Ok(i64(count))
+        }
+        e := WsaError()
+        if e == WsaeWouldBlock {
+            return Ok(-1)
+        }
+        return Fail(e)
+    }
+}
+
+/// SocketSendVNow performs a non-blocking non-overlapped vectored WSASend on h
+/// over count (base, len) u64 pairs in iov: returns the sent byte count, -1
+/// with err None on WSAEWOULDBLOCK, or Fail(e) otherwise.
+/// O(1) system calls; allocates nothing.
+export SocketSendVNow(h: uint, iov: *u8, count: int): OsResult {
+    if !WinsockReady() {
+        return FailWith(core.SysErr.Other)
+    }
+    if count <= 0 {
+        return Ok(0)
+    }
+    var wb: [128]u64 = [0; 128]
+    used := BuildWsaBufs(iov, count, mut wb)
+    if used == 0 {
+        return Ok(0)
+    }
+    var sent: u32 = 0
+    unsafe "wb holds used WSABUF descriptors; non-overlapped WSASend on FIONBIO socket" {
+        bufs := raw.PtrCast[u64, u8](raw.Data(&wb))
+        f := raw.Read(raw.PtrCast[u64, fn(uint, *u8, u32, *u32, u32, *u8, *u8): i32](WsFn(WsSend)))
+        r := f(h, bufs, Trunc[u32](used), raw.OfMut(mut sent), 0, raw.Null[u8](), raw.Null[u8]())
+        if r == 0 {
+            return Ok(i64(sent))
+        }
+        e := WsaError()
+        if e == WsaeWouldBlock {
+            return Ok(-1)
+        }
+        return Fail(e)
+    }
+}
 
 /// SocketConnectUdp connects the UDP socket h to a (no wait).
 /// O(1) system calls; allocates nothing.

@@ -3,8 +3,9 @@
 // request and one result shape over both.
 //
 // What: proc.Command, DefaultCommand, Env, Stdio, Pass and proc.Spawn, with
-// SpawnCheck (the runtime's answers as proc.Error) and Mode (a stream
-// disposition into the runtime's record).
+// SpawnCheck (the runtime's answers as proc.Error), Mode (a stream
+// disposition into the runtime's record) and SpawnSelf (an empty args[0]
+// as this program's own executable).
 //
 // How: std.rt's Spawn does the rules of the target: a name with no
 // separator searched in PATH only (with PATHEXT on Windows), never in the
@@ -85,7 +86,8 @@ export open enum Pass {
 export struct Command {
     /// The program, args[0], and its arguments. A name with no separator is
     /// searched in this process's PATH only, never in the current
-    /// directory (with PATHEXT on Windows).
+    /// directory (with PATHEXT on Windows). An empty args[0] is this
+    /// program's own executable (Executable).
     export args: []str
     /// The child's environment; a name given twice takes the later entry.
     export env: Env
@@ -292,11 +294,14 @@ Mode(d: &Stdio, i: int, s: mut core.IoSpawnReq): Error!void {
 /// sees the end when the last copy closes.
 ///
 /// A relative path in args[0] that contains a separator is taken in c.dir
-/// when c.dir is given, on both targets.
+/// when c.dir is given, on both targets. An empty args[0] starts this
+/// program's own executable again, the path Executable gives, whatever
+/// PATH, the working directory and c.dir hold; the child's args[0] is that
+/// path and the rest of c.args follow it.
 ///
 /// Errors:
-/// - NotFound when args or args[0] is empty, no program is found, or c.dir
-///   names no directory.
+/// - NotFound when args is empty, no program is found, or c.dir names no
+///   directory.
 /// - Denied when the OS refuses to start the program.
 /// - Os(0) for a NUL in an argument (args[0] included), an environment
 ///   entry or the directory; an environment entry MK_HANDLES=, which only
@@ -326,21 +331,23 @@ Mode(d: &Stdio, i: int, s: mut core.IoSpawnReq): Error!void {
 /// per PATH entry and extension and one read of the current directory for
 /// a drive-relative args[0] beside a dir with no drive, and one stat of
 /// dir after a failure when dir is given. It allocates nothing in a on
-/// Linux. On Windows, for a name searched in PATH or a relative path taken
-/// in dir, it takes a sub-arena of a (its first chunk from a's heap),
-/// freed before Spawn returns, holding
+/// Linux but for an empty args[0]. On Windows, for a name searched in PATH
+/// or a relative path taken in dir, it takes a sub-arena of a (its first
+/// chunk from a's heap), freed before Spawn returns, holding
 /// the argument list and either one candidate path (the longest PATH
 /// entry, the name and the longest PATHEXT extension, plus 2 bytes) or dir
 /// and args[0] plus 1 byte and, for a drive-relative args[0], the current
-/// directory's path. The records of the child and its pipe ends come from
-/// the process heap.
+/// directory's path. An empty args[0] takes such a sub-arena on both
+/// targets, holding the argument list and Executable's buffer. The records
+/// of the child and its pipe ends come from the process heap.
 ///
 /// Under a simulated Io the child is simulated: it runs no program, copies
 /// its stdin to its stdout, and exits with code 0 when its input ends. The
 /// arguments, environment, directory and handles are ignored, except that
-/// a program named "missing" is NotFound.
+/// a program named "missing" is NotFound; an empty args[0] starts the
+/// simulated child too, and goes to any Io but the OS's as it is.
 export Spawn(a: &Arena, io: Io, c: &Command): Error!(child: Child, stdin: ?PipeWriter, stdout: ?PipeReader, stderr: ?PipeReader) {
-    if c.args.Len() == 0 || c.args[0].Len() == 0 {
+    if c.args.Len() == 0 {
         fail NotFound
     }
     // A NUL in args[0] is refused here, before Windows' search, whose
@@ -396,7 +403,15 @@ export Spawn(a: &Arena, io: Io, c: &Command): Error!(child: Child, stdin: ?PipeW
     // dir, as Linux's chdir before execve does; on Linux the runtime
     // searches.
     win := Target.os == core.Os.Windows
-    r := if win && !HasSeparator(c.args[0]) {
+    // An empty args[0] is this program on the OS's Io; any other Io's
+    // spawn takes it as it is (a Sim's child is simulated whatever it
+    // names), and nothing here asks the host for a path.
+    again := c.args[0].Len() == 0
+    r := if again && core.IsNative(io) {
+        try SpawnSelf(a, io, c.args, vars, dir, mut s, named)
+    } else if again {
+        rt.SpawnNamed(io, c.args, vars, dir, mut s, named)
+    } else if win && !HasSeparator(c.args[0]) {
         try SpawnSearched(a, io, c.args, vars, dir, mut s, named)
     } else if win && dir.Len() > 0 && !IsAbsolute(c.args[0].AsBytes()) {
         try SpawnJoined(a, io, c.args, vars, dir, mut s, named)
@@ -407,6 +422,21 @@ export Spawn(a: &Arena, io: Io, c: &Command): Error!(child: Child, stdin: ?PipeW
         fail DirFailure(io, dir, e)
     }
     return Started(v, &s, c.group)
+}
+
+// SpawnSelf is rt.Spawn of args with the empty args[0] replaced by this
+// program's own path (ExeIn), which is absolute, so neither searched nor
+// taken in dir; built in a sub-arena of a freed before it returns.
+SpawnSelf(a: &Arena, io: Io, args: []str, vars: []str, dir: str, s: mut core.IoSpawnReq, named: []uint): Error!core.IoResult {
+    var x := try a.Sub()
+    defer x.Free()
+    exe := try ExeIn(&x)
+    var l := try List[str].WithCapacity(&x, args.Len())
+    try l.Push(exe)
+    for w in args[1..] {
+        try l.Push(w)
+    }
+    return rt.SpawnNamed(io, l.Items(), vars, dir, s, named)
 }
 
 // Started is Spawn's answer for the child whose runtime handle is v, as s

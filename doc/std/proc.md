@@ -18,6 +18,7 @@ import std.proc
 - [Pseudo-terminals](#pseudo-terminals)
 - [Handles for a child](#handles-for-a-child)
 - [Signals and exit](#signals-and-exit)
+- [This program's standard streams](#this-programs-standard-streams)
 - [Supervised workers](#supervised-workers)
 - [Errors](#errors)
 - [Cancellation](#cancellation)
@@ -41,6 +42,8 @@ import std.proc
 | Give it other handles | `Command.handles` (each a `Pass`); the child calls `Inherited` |
 | React to Ctrl+C and other signals | `WaitSignal` with a `Signal` |
 | End this program with a code | `Exit` |
+| Start this program again | `Spawn` or `Run` with an empty `args[0]`; `Executable` names the file |
+| Write a line to this program's stdout or stderr from any task | `StdStream.Stdout.Line`, `StdStream.Stderr.Write` |
 | Run copies of a server that restart | `Supervise`, `IsWorker` |
 
 Starting, waiting, reading and writing take an `io: Io` ([`Io`](README.md#4-io-and-the-system-handle)). `Supervise` and `IsWorker` take `sys`. `Signal`, `Kill`, `Detach`, the `Close` calls and `Exit` take no `Io`.
@@ -53,6 +56,7 @@ See also the cookbook recipes [Run a program and read its output](../cookbook.md
 
 - `args[0]` with a separator is a path. A relative path is taken in `Command.dir` when it is given, else in the working directory.
 - `args[0]` with no separator is a name, searched in `PATH` only (with `PATHEXT` on Windows). It is never searched in the current directory, not even through an empty or `.` entry of `PATH`. On Windows the path found replaces `args[0]` on the child's command line.
+- An empty `args[0]` is this program's own executable, the path `Executable(a, io)` gives: on Linux what `/proc/self/exe` names, on Windows the file the program was loaded from. It is neither searched nor taken in `Command.dir`, so a program can start itself again whatever `PATH` and its working directory hold, which `sys.args[0]` (the name it was started as) does not promise. The child's `args[0]` is that path. Under a simulated Io the child is simulated, as for any program, and `Executable` is `Unsupported`.
 - On Windows the arguments are quoted so that the child's `CommandLineToArgvW` gives back the same list. A `.bat` or `.cmd` program runs through `cmd.exe`. `Spawn` quotes and escapes each argument for `cmd.exe`. It refuses with `Os(0)` an argument that holds a CR or LF, and a script path that holds a quote or ends in a backslash.
 - `Command.env` is an `Env`: `Inherit` this process's environment, `Replace` it with a list of `NAME=value` entries, or `Extend` it with such a list, each entry replacing the variable of its name or adding it. With `Replace` nothing is added: on Windows pass `SYSTEMROOT` when the child uses Winsock or CryptoAPI. When a name appears twice, the later entry wins. On Windows names compare ignoring case.
 - A NUL byte in an argument, an environment entry or the directory is `Os(0)`. A `Command.dir` that names no directory is `NotFound`.
@@ -126,6 +130,34 @@ A child gets its three standard streams and the handles its `Command.handles` na
 `Child.Signal` sends a signal to a child on Linux. Windows can send no signal but a kill to another process, so there it fails with `Unsupported`.
 
 `Exit(code)` flushes the standard streams and ends the process at once. Other tasks are not joined, and no `defer` runs. Returning from `Main` is the usual way to end; `Exit` is for a specific exit code.
+
+## This program's standard streams
+
+`System.Stdout()` and `Print` write this program's standard output, but `System` is neither `Send` nor `Share`, so it stays with `Main`. A task that holds only an `Io` writes with `StdStream`, a plain value any task may hold: `StdStream.Stdout` or `StdStream.Stderr`.
+
+- `Line(io, text)` writes `text` and a newline, and `Write(io, data)` writes `data` as it is. Nothing is added: no level, no time, and no cut, unlike a [std.log](log.md) record.
+- Each call is one write, under the stream's lock. Lines from many tasks, `std.log`'s records and `System`'s writes never split one another.
+- The flush rule: a call first writes out what `System.Stdout`'s writers and `Print` have buffered (or `Stderr`'s and `PrintErr`'s), then its own bytes, and they have left the process when it returns. Bytes written to `System`'s writers after it stay buffered as usual, until a flush, a read of standard input, the next `StdStream` write or `std.log` record, or the end of the program.
+- A call is not a cancellation point: a cancelled task's line still goes out. It fails with `WriteError` when the write fails. `Line` copies a line on the stack up to 4,095 bytes of text, and a longer one in an arena on the process heap, which can fail with `OutOfMemory`.
+- Under a [simulated Io](#under-a-simulated-io) it writes to this program's real stream, as `std.log` does.
+
+```mk
+// verdict: ok
+import std.proc
+
+// Worker has no System, only an Io.
+Worker(io: Io) {
+    proc.StdStream.Stdout.Line(io, "worker done") else {}
+}
+
+export Main(sys: &System) {
+    scope s := sys.io.Scope() {
+        for _ in 0..4 {
+            s.go Worker(sys.io)
+        }
+    }
+}
+```
 
 ## Supervised workers
 
@@ -475,7 +507,8 @@ Fields:
 
 - `args: []str`: The program, args[0], and its arguments. A name with no separator is
   searched in this process's PATH only, never in the current
-  directory (with PATHEXT on Windows).
+  directory (with PATHEXT on Windows). An empty args[0] is this
+  program's own executable (Executable).
 - `env: Env`: The child's environment; a name given twice takes the later entry.
 - `dir: ?str`: The child's working directory; none (or empty) keeps this process's.
 - `stdin: Stdio`: Where stdin, stdout and stderr go.
@@ -533,6 +566,32 @@ export open type Error = NotFound | Denied | TooLarge | Os | Canceled | OutOfMem
 ```
 
 Every way a std.proc operation fails.
+
+### `Executable`
+
+```
+export Executable(a: &Arena, io: Io): Error!str from a
+```
+
+- Flows: The result borrows from a.
+- Errors: Error (Canceled, OutOfMemory, Denied, NotFound, Os(code: i64), TooLarge, Unsupported)
+
+The path of this program's own executable file, copied into a: on Linux
+what /proc/self/exe names (absolute, with links resolved), on Windows
+the file the program was loaded from (GetModuleFileNameW). sys.args[0]
+is the name the program was started as, which may be a bare name found
+in a directory PATH does not hold, or a path relative to a directory
+since left; this names the file itself. Spawn and Run read an empty
+args[0] as this path, so a program can start itself again without it.
+
+Errors: Unsupported under an Io that is not the OS's (a std.sim Io, a
+Recorder or a Replayer), whose world holds no file of this program;
+OutOfMemory when a cannot hold the path; Os(0) when the OS gives no
+path, or one that is not UTF-8.
+
+O(path): one system call (two on Windows for a path of 1,024 UTF-16
+units or more); allocates the path in a, and a buffer of 4 KiB on Linux,
+96 KiB on Windows, in a sub-arena of a freed before it returns.
 
 ### `Exit`
 
@@ -604,8 +663,8 @@ export error NotFound
 ```
 
 The program or its directory was not found: no program at args[0],
-args or args[0] is empty, or dir names no directory (Command.dir is
-missing or not a directory).
+args is empty, or dir names no directory (Command.dir is missing or not
+a directory).
 
 ### `Os`
 
@@ -908,10 +967,11 @@ input written to its standard input, which is then closed. The child
 gets this process's environment and working directory. Once the child
 has exited, returns
 its exit code and everything it wrote to standard output and standard
-error. args[0] is a path, or a name searched in PATH. An empty input
+error. args[0] is a path, or a name searched in PATH; an empty args[0]
+runs this program's own executable again, as Spawn does. An empty input
 gives the child the null device as standard input.
 
-Errors: NotFound for an empty args or args[0]; TooLarge when the output
+Errors: NotFound for an empty args; TooLarge when the output
 passes limit bytes, both streams together, which kills the child at
 once; otherwise Spawn's errors and the OS's. A negative limit panics
 (code 8). On Canceled, TooLarge or any other failure after the start,
@@ -969,11 +1029,14 @@ process's copy releases only that copy, with no shutdown, and the peer
 sees the end when the last copy closes.
 
 A relative path in args[0] that contains a separator is taken in c.dir
-when c.dir is given, on both targets.
+when c.dir is given, on both targets. An empty args[0] starts this
+program's own executable again, the path Executable gives, whatever
+PATH, the working directory and c.dir hold; the child's args[0] is that
+path and the rest of c.args follow it.
 
 Errors:
-- NotFound when args or args[0] is empty, no program is found, or c.dir
-  names no directory.
+- NotFound when args is empty, no program is found, or c.dir names no
+  directory.
 - Denied when the OS refuses to start the program.
 - Os(0) for a NUL in an argument (args[0] included), an environment
   entry or the directory; an environment entry MK_HANDLES=, which only
@@ -1003,19 +1066,21 @@ O(bytes of args, the environment and PATH), plus on Windows one stat
 per PATH entry and extension and one read of the current directory for
 a drive-relative args[0] beside a dir with no drive, and one stat of
 dir after a failure when dir is given. It allocates nothing in a on
-Linux. On Windows, for a name searched in PATH or a relative path taken
-in dir, it takes a sub-arena of a (its first chunk from a's heap),
-freed before Spawn returns, holding
+Linux but for an empty args[0]. On Windows, for a name searched in PATH
+or a relative path taken in dir, it takes a sub-arena of a (its first
+chunk from a's heap), freed before Spawn returns, holding
 the argument list and either one candidate path (the longest PATH
 entry, the name and the longest PATHEXT extension, plus 2 bytes) or dir
 and args[0] plus 1 byte and, for a drive-relative args[0], the current
-directory's path. The records of the child and its pipe ends come from
-the process heap.
+directory's path. An empty args[0] takes such a sub-arena on both
+targets, holding the argument list and Executable's buffer. The records
+of the child and its pipe ends come from the process heap.
 
 Under a simulated Io the child is simulated: it runs no program, copies
 its stdin to its stdout, and exits with code 0 when its input ends. The
 arguments, environment, directory and handles are ignored, except that
-a program named "missing" is NotFound.
+a program named "missing" is NotFound; an empty args[0] starts the
+simulated child too, and goes to any Io but the OS's as it is.
 
 ### `Status`
 
@@ -1034,6 +1099,64 @@ Fields:
 
 - `code: ?int`: The exit code; none exactly when a signal ended the child on Linux.
 - `signal: ?Signal`: The signal that ended the child, when Signal has a member for it.
+
+### `StdStream`
+
+```
+export enum StdStream
+```
+
+One of this process's standard output streams. A plain value, Send and
+Share, so any task may hold it and write with an Io alone.
+
+Every write goes out whole: under the stream's lock, after the bytes
+System.Stdout's (or Stderr's) writers and Print have buffered, and out
+of the process before the call returns. So writes from many tasks,
+std.log's records and System's writes never split one another, and
+each comes out after what was buffered before it. Bytes written to
+System's writers after it stay buffered, as ever, until their flush, a
+read of stdin, the next write here or std.log's next record, or the
+program's end.
+
+Variants:
+
+- `Stdout`: Standard output, where System.Stdout and Print write.
+- `Stderr`: Standard error, where System.Stderr and PrintErr write.
+
+### `StdStream.Line`
+
+```
+export StdStream.Line(self, io: Io, text: str): WriteError|OutOfMemory!void
+```
+
+- Errors: WriteError, OutOfMemory
+
+Writes text and a newline to the stream as one write, so the line comes
+out whole, with no prefix and no cut, as Write writes. Not a
+cancellation point.
+
+Fails with WriteError as Write does, and with OutOfMemory, writing
+nothing, when a line of 4,096 bytes or more (its newline included)
+cannot be copied. O(text): a line of up to 4,095 bytes of text is
+copied on the stack; a longer one into an arena on the process heap,
+freed before Line returns.
+
+### `StdStream.Write`
+
+```
+export StdStream.Write(self, io: Io, data: []u8): WriteError!void
+```
+
+- Errors: WriteError
+
+Writes data to the stream as it is, whole, with one write: nothing is
+added, so a line is data ending with its newline. Not a cancellation
+point: a cancelled task's write still goes out.
+
+Fails with WriteError when the write fails, and on an Io that reaches no
+process stream. Under a std.sim Io (or a Recorder or Replayer) it writes
+to this process's stream all the same, as std.log does. O(data and the
+bytes buffered before it); allocates nothing.
 
 ### `Stdio`
 

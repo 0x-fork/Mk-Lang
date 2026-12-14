@@ -200,6 +200,8 @@ A handler fills in the `Response` it is given; the server sends it when the hand
 - A handler that fails with `Status(code)` sends that status, the fields it set and an empty body. Any other error, or a code outside 200 to 999, sends 500 and ends the connection.
 - The server writes the framing itself: a `Content-Length` that matches the body, or chunks when the handler set `Transfer-Encoding: chunked`. A handler's `Connection: close` ends the connection after the reply.
 
+Set `ServerOptions.socket_recv_buf_bytes` to request a receive buffer size in bytes on each accepted TCP socket. Zero keeps the system default. This setting has no effect on the request body limit.
+
 ### HTTP/2 servers
 
 Set `ServerOptions.h2 = true` with a TLS acceptor in `secure` to negotiate

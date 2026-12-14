@@ -38,9 +38,19 @@ import std.raw
 
 struct PollState {
     port: raw.Atomic[u64]
+    hr_active: raw.Atomic[i32]
+    hr_sleepers: raw.Atomic[i32]
+    hr_sem_addr: raw.Atomic[u64]
 }
 
-var Poll: PollState = PollState(port: raw.Atomic[u64].New(0))
+var Poll: PollState = PollState(port: raw.Atomic[u64].New(0), hr_active: raw.Atomic[i32].New(0),
+    hr_sleepers: raw.Atomic[i32].New(0), hr_sem_addr: raw.Atomic[u64].New(0))
+
+HrSem(): *Sem {
+    unsafe "PollInit committed Poll.hr_sem_addr before any PollWait call" {
+        return raw.FromAddr[Sem](Trunc[uint](Poll.hr_sem_addr.Load()))
+    }
+}
 
 // WakeKey marks PollWake's completion packet, which has no OVERLAPPED.
 const WakeKey: uint = 0x4D4B
@@ -53,6 +63,7 @@ const OsBack: int = 32
 const OsSock: int = 40
 const OsFlags: int = 48
 const OsCount: int = 52
+const OsStreamZeroBytes: int = 56
 const OsResub: int = 56
 const OsResubBytes: int = 60
 const OsAddrs: int = 64
@@ -109,6 +120,18 @@ export PollInit(force_epoll: bool): u32 {
         if p == 0 {
             return 0
         }
+        pg := Reserve(4096, 4096)
+        if raw.IsNull(pg) || !Commit(pg, 4096) {
+            _ = CloseHandle(p)
+            return 0
+        }
+        sp := raw.PtrCast[u8, Sem](pg)
+        raw.Write(sp, NewSem())
+        if !SemInit(mut *sp) {
+            _ = CloseHandle(p)
+            return 0
+        }
+        Poll.hr_sem_addr.Store(u64(raw.Addr(pg)))
         // Published once, before any other poll call (Start step 4, on the
         // only thread): the store and every later Load are sequentially
         // consistent, the publication edge for the port handle.
@@ -156,17 +179,19 @@ export PollDetach(h: uint) {
 export PollSubmit(op: *Op): bool {
     o := OsArea(op)
     unsafe "op is the caller's operation; from here the one-owner rule holds" {
-        raw.Fill(o, 0, 160)
-        Put64(o, OsBack, u64(raw.Addr(op)))
         k := (*op).kind
-        if k == OpRead || k == OpWrite {
-            return SubmitFile(op, o)
-        }
-        if k == OpRecv || k == OpSend {
+        if k == OpRecv || k == OpSend || k == OpSendV {
+            raw.Fill(o, 0, OsStreamZeroBytes)
+            Put64(o, OsBack, u64(raw.Addr(op)))
+            if k == OpSendV {
+                return SubmitSendV(op, o)
+            }
             return SubmitStream(op, o)
         }
-        if k == OpSendV {
-            return SubmitSendV(op, o)
+        raw.Fill(o, 0, 160)
+        Put64(o, OsBack, u64(raw.Addr(op)))
+        if k == OpRead || k == OpWrite {
+            return SubmitFile(op, o)
         }
         if k == OpAccept {
             return SubmitAccept(op, o)
@@ -987,7 +1012,22 @@ export PollWait(timeout_ns: i64, out: mut []*Op): int {
         return 0
     }
     if timeout_ns < 0 {
-        return Dequeue(timeout_ns, out, max).k
+        for Poll.hr_active.Load() > 0 {
+            _ = Poll.hr_sleepers.Add(1)
+            if Poll.hr_active.Load() > 0 {
+                unsafe "HrSem lives until exit" {
+                    _ = SemWait(&*HrSem(), -1)
+                }
+                _ = Poll.hr_sleepers.Add(-1)
+                return 0
+            }
+            _ = Poll.hr_sleepers.Add(-1)
+        }
+        r := Dequeue(timeout_ns, out, max)
+        if r.saw_hr && Poll.hr_active.Load() > 0 {
+            PollWake()
+        }
+        return r.k
     }
     if timeout_ns == 0 {
         // A non-blocking call never keeps a wake (the Linux backends' rule
@@ -1026,6 +1066,8 @@ export PollWait(timeout_ns: i64, out: mut []*Op): int {
             _ = PostQueuedCompletionStatus(Port(), 0, HrKey, raw.Null[u8]())
         }
     }
+    _ = Poll.hr_active.Add(1)
+    var out_k := 0
     for {
         a := HrArm(left)
         var wait := left
@@ -1038,34 +1080,50 @@ export PollWait(timeout_ns: i64, out: mut []*Op): int {
         r := Dequeue(wait, out, max)
         HrRelease(a.slot)
         if r.k > 0 || r.woke || deadline < 0 {
-            return r.k
+            out_k = r.k
+            break
         }
         now := Now()
         if now >= deadline {
-            return 0
+            out_k = 0
+            break
         }
         left = deadline - now
     }
+    if Poll.hr_active.Add(-1) == 1 {
+        sl := Poll.hr_sleepers.Load()
+        if sl > 0 {
+            unsafe "HrSem lives until exit" {
+                SemPost(&*HrSem(), Trunc[u32](sl))
+            }
+        }
+    }
+    return out_k
 }
 
 // Dequeue is one GetQueuedCompletionStatusEx of at most max packets, each
-// finished and put in out; woke says a PollWake packet was among them.
-Dequeue(timeout_ns: i64, out: mut []*Op, max: int): (k: int, woke: bool) {
+// finished and put in out; woke says a PollWake packet was among them and
+// saw_hr says a high-resolution timer packet (HrKey) was dequeued.
+Dequeue(timeout_ns: i64, out: mut []*Op, max: int): (k: int, woke: bool, saw_hr: bool) {
     var entries: [256]u64 = [0; 256]
     var got: u32 = 0
     unsafe "kernel32; entries holds 64 OVERLAPPED_ENTRY records" {
         if GetQueuedCompletionStatusEx(Port(), raw.PtrCast[u64, u8](raw.DataMut(mut entries)), Trunc[u32](max),
             raw.OfMut(mut got), Millis(timeout_ns), 0) == 0 {
-            return (k: 0, woke: false)
+            return (k: 0, woke: false, saw_hr: false)
         }
         var k := 0
         var woke := false
+        var saw_hr := false
         for i in 0..int(got) {
             ov := entries[i * 4 + 1]
             if ov == 0 {
                 // A wake (WakeKey) or a timer's packet (HrKey).
-                if Trunc[uint](entries[i * 4]) == WakeKey {
+                key := Trunc[uint](entries[i * 4])
+                if key == WakeKey {
                     woke = true
+                } else if key == HrKey {
+                    saw_hr = true
                 }
                 continue
             }
@@ -1080,7 +1138,7 @@ Dequeue(timeout_ns: i64, out: mut []*Op, max: int): (k: int, woke: bool) {
                 k += 1
             }
         }
-        return (k: k, woke: woke)
+        return (k: k, woke: woke, saw_hr: saw_hr)
     }
 }
 

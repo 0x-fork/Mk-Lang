@@ -80,6 +80,11 @@ const ExclusiveLock: i32 = 4
 const FcntlLockState: i32 = 1
 const FcntlHasMoved: i32 = 20
 
+// Device capability bits reported by FDeviceCharacteristics (sqlite3.h SQLITE_IOCAP_*).
+const IocapUndeletableWhenOpen: i32 = 0x0800
+const IocapPowersafeOverwrite: i32 = 0x1000
+const IocapSubpageRead: i32 = 0x8000
+
 // VFS sizing, permission, ASCII path and time conversion constants.
 const VfsVersion: i32 = 2
 const IoMethodsVersion: i32 = 2
@@ -325,7 +330,24 @@ VDelete(vfs: *Vfs, name: *u8, sync_dir: i32): i32 {
     return Ok
 }
 
-// SyncParent syncs the directory holding p through rt.DirSync(io, ...):
+// DirectOsHandle returns the underlying OS handle when io is native, the
+// caller is already running off-task (such as on a blocking pool thread), and
+// the handle is synchronous. Under std.sim or on a task stack, returns false.
+DirectOsHandle(f: *File, io: Io): (ok: bool, os: uint) {
+    if !core.IsNative(io) || !raw.IsNull(rt.CurrentSlot()) {
+        return (ok: false, os: 0)
+    }
+    unsafe "f is an open File whose handle is a live HandleRec" {
+        r := rt.Rec((*f).handle)
+        if !(*r).async {
+            return (ok: true, os: (*r).os)
+        }
+    }
+    return (ok: false, os: 0)
+}
+
+// SyncParent syncs the directory holding p through rt.DirSync(io, ...) or
+// sys.SyncDir directly when already executing off-task on native Io:
 // SyncParentOk synced, SyncParentSkip directory skipped/not found,
 // SyncParentFail fsync or Io failure.
 SyncParent(io: Io, p: str): int {
@@ -339,6 +361,16 @@ SyncParent(io: Io, p: str): int {
         dir = "/"
     } else if i > 0 {
         dir = p[0..i]
+    }
+    if core.IsNative(io) && raw.IsNull(rt.CurrentSlot()) {
+        rs := sys.SyncDir(dir.AsBytes())
+        if rs.err == core.SysErr.None {
+            return SyncParentOk
+        }
+        if rs.err == core.SysErr.NotFound || rs.err == core.SysErr.Denied || rs.err == core.SysErr.Unsupported {
+            return SyncParentSkip
+        }
+        return SyncParentFail
     }
     r := rt.DirSync(io, dir.AsBytes())
     if r.err == core.SysErr.None {
@@ -517,11 +549,17 @@ VSleep(vfs: *Vfs, micros: i32): i32 {
 // VCurrentTimeInt64 is xCurrentTimeInt64: Julian day milliseconds from rt.WallClock(io).
 VCurrentTimeInt64(vfs: *Vfs, out: *i64): i32 {
     io := VfsIo()
-    r := rt.WallClock(io)
-    if r.err != core.SysErr.None {
-        return ErrorCode
+    var ns: i64 = 0
+    if core.IsNative(io) {
+        ns = sys.WallNow()
+    } else {
+        r := rt.WallClock(io)
+        if r.err != core.SysErr.None {
+            return ErrorCode
+        }
+        ns = r.value
     }
-    ms := r.value / NanosPerMilli
+    ms := ns / NanosPerMilli
     unsafe "out is sqlite's" {
         raw.Write(out, JulianUnixEpochMs + ms)
     }
@@ -570,38 +608,56 @@ FClose(f: *File): i32 {
     return Ok
 }
 
-// FRead is xRead: reads n bytes at off via core.IoRead; short reads are
-// zero-filled and reported as SQLITE_IOERR_SHORT_READ.
+// FRead is xRead: reads n bytes at off via direct OS read when off-task on a
+// synchronous native handle, else via core.IoRead; short reads are zero-filled
+// and reported as SQLITE_IOERR_SHORT_READ.
 FRead(f: *File, buf: *u8, n: i32, off: i64): i32 {
     if n < 0 || off < 0 {
         return IoErrRead
     }
     io := FileIo(f)
+    direct := DirectOsHandle(f, io)
     var got := 0
     want := int(n)
     unsafe "f is open and buf holds n bytes" {
         for got < want {
-            r := core.IoRead(io, (*f).handle, raw.SliceMut(raw.Offset(buf, got), want - got), off + i64(got))
-            if r.err != core.SysErr.None {
-                raw.Fill(raw.Offset(buf, got), 0, want - got)
-                return IoErrRead
+            dst := raw.SliceMut(raw.Offset(buf, got), want - got)
+            if direct.ok {
+                rs := sys.ReadAtDirect(direct.os, dst, off + i64(got))
+                if rs.err != core.SysErr.None {
+                    raw.Fill(raw.Offset(buf, got), 0, want - got)
+                    return IoErrRead
+                }
+                if rs.value == 0 {
+                    raw.Fill(raw.Offset(buf, got), 0, want - got)
+                    return IoErrShortRead
+                }
+                got += Trunc[int](rs.value)
+            } else {
+                r := core.IoRead(io, (*f).handle, dst, off + i64(got))
+                if r.err != core.SysErr.None {
+                    raw.Fill(raw.Offset(buf, got), 0, want - got)
+                    return IoErrRead
+                }
+                if r.value == 0 {
+                    raw.Fill(raw.Offset(buf, got), 0, want - got)
+                    return IoErrShortRead
+                }
+                got += Trunc[int](r.value)
             }
-            if r.value == 0 {
-                raw.Fill(raw.Offset(buf, got), 0, want - got)
-                return IoErrShortRead
-            }
-            got += Trunc[int](r.value)
         }
     }
     return Ok
 }
 
-// FWrite is xWrite: writes all n bytes at off via core.IoWrite.
+// FWrite is xWrite: writes all n bytes at off via direct OS write when
+// off-task on a synchronous native handle, else via core.IoWrite.
 FWrite(f: *File, buf: *u8, n: i32, off: i64): i32 {
     if n < 0 || off < 0 {
         return IoErrWrite
     }
     io := FileIo(f)
+    direct := DirectOsHandle(f, io)
     total := int(n)
     unsafe "f is open and buf holds n bytes" {
         if (*f).readonly {
@@ -609,31 +665,47 @@ FWrite(f: *File, buf: *u8, n: i32, off: i64): i32 {
         }
         var done := 0
         for done < total {
-            r := core.IoWrite(io, (*f).handle, raw.Slice(raw.Offset(buf, done), total - done), off + i64(done))
-            if r.err != core.SysErr.None || r.value <= 0 {
-                // Part of the write may have landed: the size is no longer known.
-                ForgetSize((*f).inode)
-                return if r.err == core.SysErr.NoSpace { Full } else { IoErrWrite }
+            src := raw.Slice(raw.Offset(buf, done), total - done)
+            if direct.ok {
+                rs := sys.WriteAtDirect(direct.os, src, off + i64(done))
+                if rs.err != core.SysErr.None || rs.value <= 0 {
+                    ForgetSize((*f).inode)
+                    return if rs.err == core.SysErr.NoSpace { Full } else { IoErrWrite }
+                }
+                done += Trunc[int](rs.value)
+            } else {
+                r := core.IoWrite(io, (*f).handle, src, off + i64(done))
+                if r.err != core.SysErr.None || r.value <= 0 {
+                    // Part of the write may have landed: the size is no longer known.
+                    ForgetSize((*f).inode)
+                    return if r.err == core.SysErr.NoSpace { Full } else { IoErrWrite }
+                }
+                done += Trunc[int](r.value)
             }
-            done += Trunc[int](r.value)
         }
         GrowSize((*f).inode, off + i64(total))
     }
     return Ok
 }
 
-// FTruncate is xTruncate: truncates the file via rt.FileTruncate(io, ...).
+// FTruncate is xTruncate: truncates the file directly off-task on native Io,
+// else via rt.FileTruncate(io, ...).
 FTruncate(f: *File, size: i64): i32 {
     io := FileIo(f)
     if size < 0 {
         return IoErrTruncate
     }
+    direct := DirectOsHandle(f, io)
     unsafe "f is open" {
         if (*f).readonly {
             return IoErrTruncate
         }
-        r := rt.FileTruncate(io, (*f).handle, size)
-        if r.err != core.SysErr.None {
+        err := if direct.ok {
+            sys.Truncate(direct.os, size).err
+        } else {
+            rt.FileTruncate(io, (*f).handle, size).err
+        }
+        if err != core.SysErr.None {
             ForgetSize((*f).inode)
             return IoErrTruncate
         }
@@ -642,20 +714,28 @@ FTruncate(f: *File, size: i64): i32 {
     return Ok
 }
 
-// FSync is xSync: routes data-only syncs through rt.FileDataSync and full
-// syncs through core.IoSync, then syncs the parent directory once if dirsync.
+// FSync is xSync: routes data-only syncs through sys.DataSync / rt.FileDataSync
+// and full syncs through sys.SyncFile / core.IoSync, then syncs the parent
+// directory once if dirsync.
 FSync(f: *File, flags: i32): i32 {
     io := FileIo(f)
+    direct := DirectOsHandle(f, io)
     unsafe "f is open; its name lives until xClose" {
         if (*f).readonly {
             return Ok
         }
-        r := if (flags & SyncDataOnly) != 0 {
-            rt.FileDataSync(io, (*f).handle)
+        err := if direct.ok {
+            if (flags & SyncDataOnly) != 0 {
+                sys.DataSync(direct.os).err
+            } else {
+                sys.SyncFile(direct.os).err
+            }
+        } else if (flags & SyncDataOnly) != 0 {
+            rt.FileDataSync(io, (*f).handle).err
         } else {
-            core.IoSync(io, (*f).handle)
+            core.IoSync(io, (*f).handle).err
         }
-        if r.err != core.SysErr.None {
+        if err != core.SysErr.None {
             return IoErrFsync
         }
         if (*f).dirsync {
@@ -672,21 +752,32 @@ FSync(f: *File, flags: i32): i32 {
     return Ok
 }
 
-// FFileSize is xFileSize: the Inode's cached size (vfssize.mk), else core.IoSize(io, ...), then cached.
+// FFileSize is xFileSize: the Inode's cached size (vfssize.mk), else sys.FileSize / core.IoSize, then cached.
 FFileSize(f: *File, out: *i64): i32 {
     io := FileIo(f)
+    direct := DirectOsHandle(f, io)
     unsafe "f is open and out is sqlite's" {
         c := CachedSize((*f).inode)
         if c.known {
             raw.Write(out, c.size)
             return Ok
         }
-        r := core.IoSize(io, (*f).handle)
-        if r.err != core.SysErr.None {
+        var sz: i64 = 0
+        var err := core.SysErr.None
+        if direct.ok {
+            rs := sys.FileSize(direct.os)
+            err = rs.err
+            sz = rs.value
+        } else {
+            r := core.IoSize(io, (*f).handle)
+            err = r.err
+            sz = r.value
+        }
+        if err != core.SysErr.None {
             return IoErrFstat
         }
-        StoreSize((*f).inode, c.at, r.value)
-        raw.Write(out, r.value)
+        StoreSize((*f).inode, c.at, sz)
+        raw.Write(out, sz)
     }
     return Ok
 }
@@ -878,7 +969,14 @@ FSectorSize(f: *File): i32 {
 }
 
 FDeviceCharacteristics(f: *File): i32 {
-    return 0
+    io := FileIo(f)
+    if !core.IsNative(io) {
+        return 0
+    }
+    if Target.os == core.Os.Windows {
+        return IocapUndeletableWhenOpen | IocapPowersafeOverwrite | IocapSubpageRead
+    }
+    return IocapPowersafeOverwrite | IocapSubpageRead
 }
 
 // The VFS block: Vfs, IoMethods, and the name "mk".

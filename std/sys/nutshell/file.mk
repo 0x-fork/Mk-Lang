@@ -56,6 +56,18 @@ export WriteOnce(h: uint, data: []u8, pos: i64): OsResult {
     return Unsupported()
 }
 
+/// ReadAtDirect has std/sys/linux's contract; this placeholder fails with Unsupported.
+/// O(1); allocates nothing.
+export ReadAtDirect(h: uint, buf: mut []u8, pos: i64): OsResult {
+    return Unsupported()
+}
+
+/// WriteAtDirect has std/sys/linux's contract; this placeholder fails with Unsupported.
+/// O(1); allocates nothing.
+export WriteAtDirect(h: uint, data: []u8, pos: i64): OsResult {
+    return Unsupported()
+}
+
 /// OpenFile has std/sys/linux's contract; this placeholder fails with Other.
 /// O(1); allocates nothing.
 export OpenFile(path: str, mode: u32, async: bool): OsResult {

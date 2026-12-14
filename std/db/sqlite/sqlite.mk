@@ -6,10 +6,11 @@
 // Rollback, SetBusyTimeout, EnableWal, Changes, LastInsertRowId, Close), Stmt
 // (BindNull, BindInt, BindFloat, BindText, BindBlob, ClearBindings, Step,
 // ColumnCount, ColumnName, ColumnType, IsNull, Int, Float, Str, Blob, Reset,
-// Close), ValueKind, SyncMode, and the Error set (Sqlite, Busy, Misuse), over
-// import c.sqlite3. Concurrent WAL pooling (WalPool, WalConn, WalOptions,
-// DefaultWalOptions) lives in pool.mk; SQLite mutexes and VFS live in mutex.mk
-// and vfs.mk.
+// Close), ValueKind, SyncMode, and the Error set (Sqlite, Busy, Misuse,
+// Interrupted), over import c.sqlite3. Concurrent WAL pooling (WalPool,
+// WalConn, WalOptions, DefaultWalOptions) lives in pool.mk; SQLite mutexes
+// and VFS live in mutex.mk and vfs.mk; Interrupt and the step limits in
+// watch.mk.
 //
 // How: Db and Stmt are linear, so a try cannot leak either. With SQLite built
 // SQLITE_THREADSAFE=2 (multi-thread mode) and Mk's mutex callbacks registered
@@ -26,9 +27,10 @@
 // Cancellation: Open, Prepare, Exec, Begin, BeginImmediate, Commit, Rollback,
 // SetBusyTimeout, EnableWal and Step take an Io. In a cancelled scope they
 // fail with Canceled before starting or while waiting for the connection lock
-// or blocking pool. Once a statement step has started on a pool thread it runs
-// to its next row. Methods without an Io wait through the Db's or Stmt's open
-// Io with cancellation masked.
+// or blocking pool. Once a statement step has started on a pool thread a
+// cancel does not stop it: Db.Interrupt, from any task, and the step limits
+// (Db.SetTimeLimit, Db.SetStepLimit) do, with Interrupted. Methods without an
+// Io wait through the Db's or Stmt's open Io with cancellation masked.
 
 import c.sqlite3
 import std.core
@@ -71,11 +73,15 @@ export error Busy
 /// SQLITE_MISUSE: the call broke sqlite's rules for its interface, or
 /// Prepare was given no statement.
 export error Misuse
+/// SQLITE_INTERRUPT: the statement step was stopped by Db.Interrupt, or by
+/// the connection's time or instruction limit (SetTimeLimit, SetStepLimit).
+/// The statement is reset and the connection stays usable.
+export error Interrupted
 
 /// Every failure of this module. SQLITE_NOMEM is OutOfMemory and
-/// SQLITE_INTERRUPT is Canceled. The set is open, so a match on it outside
-/// std keeps a `_` arm.
-export open type Error = Sqlite | Busy | Misuse | OutOfMemory | Canceled
+/// SQLITE_INTERRUPT is Interrupted. The set is open, so a match on it
+/// outside std keeps a `_` arm.
+export open type Error = Sqlite | Busy | Misuse | OutOfMemory | Canceled | Interrupted
 
 /// The storage class of a result column in the current row (Stmt.ColumnType).
 export enum ValueKind {
@@ -115,6 +121,9 @@ export linear struct Db {
     // The arm word of PrepareStrict's authorizer (strict.mk), null until the first strict compile installs it;
     // only touched under mu.
     strict: *StrictGate
+    // The progress handler's state (watch.mk), allocated by Open; its state and limits change atomically, from
+    // any task, the rest under mu.
+    watch: *Watch
 }
 
 // Fallback process-wide lock used only when sqlite3.c was built with
@@ -183,7 +192,7 @@ Fail(code: i32): Error {
         CodeBusy { Busy }
         CodeMisuse { Misuse }
         CodeNoMem { OutOfMemory }
-        CodeInterrupt { Canceled }
+        CodeInterrupt { Interrupted }
         _ { Sqlite(code: code) }
     }
 }
@@ -397,23 +406,37 @@ OpenWith(a: &Arena, io: Io, path: str, flags: i32): Error!Db {
         path_addr = raw.Addr(raw.DataMut(buf))
     }
     try Initialize()
+    w := WatchNew(io)
+    if raw.IsNull(w) {
+        fail OutOfMemory
+    }
     args := OpenJobArgs(io: io, path_addr: path_addr, flags: flags, h_addr: 0, rc: 0)
     var res := args
     if SingleThreadMode() {
-        g := try LockMutex(&Big, io)
+        g := LockMutex(&Big, io) else e {
+            WatchDrop(w)
+            fail e
+        }
         res = runtime.Blocking(io, args, OpenJob) else e {
             g.Unlock()
+            WatchDrop(w)
             fail e
         }
         g.Unlock()
     } else {
-        res = try runtime.Blocking(io, args, OpenJob)
+        res = runtime.Blocking(io, args, OpenJob) else e {
+            WatchDrop(w)
+            fail e
+        }
     }
     if res.rc != sqlite3.SqliteOk {
+        WatchDrop(w)
         fail Fail(res.rc)
     }
-    unsafe "res.h_addr is a live sqlite3 handle opened by OpenJob" {
-        return Db(h: raw.FromAddr[sqlite3.Sqlite3](res.h_addr), mu: Mutex[u8].New(0), io: io, cache: raw.Null[StmtCache](), strict: raw.Null[StrictGate]())
+    unsafe "res.h_addr is a live sqlite3 handle opened by OpenJob, not yet shared" {
+        h := raw.FromAddr[sqlite3.Sqlite3](res.h_addr)
+        WatchInstall(h, w)
+        return Db(h: h, mu: Mutex[u8].New(0), io: io, cache: raw.Null[StmtCache](), strict: raw.Null[StrictGate](), watch: w)
     }
 }
 
@@ -450,7 +473,8 @@ export Db.Prepare(&self, a: &Arena, io: Io, sql: str): Error!Stmt from self, a {
 
 /// Runs every statement of sql, discarding rows. Fails as Prepare and Step
 /// do, at the first statement that fails; the statements before it have
-/// run. The connection lock is taken once per statement, so another task
+/// run. Each statement is one step for Db.Interrupt and the connection's
+/// limits. The connection lock is taken once per statement, so another task
 /// may run between two. Runs on runtime.Blocking on native Ios and allocates
 /// nothing in Mk.
 export Db.Exec(&self, io: Io, sql: str): Error!void {
@@ -465,10 +489,13 @@ export Db.Exec(&self, io: Io, sql: str): Error!void {
     for off < sql.Len() {
         g := try self.Lock(io)
         args := ExecJobArgs(io: io, h_addr: raw.Addr(self.h), sql_addr: sql_addr, sql_len: sql.Len(), off: off, next_off: sql.Len(), rc: 0)
+        WatchArm(raw.Of(self), io)
         res := runtime.Blocking(io, args, ExecJob) else e {
+            WatchDisarm(raw.Of(self))
             g.Unlock()
             fail e
         }
+        WatchDisarm(raw.Of(self))
         g.Unlock()
         if res.rc != sqlite3.SqliteOk {
             fail Fail(res.rc)
@@ -479,24 +506,24 @@ export Db.Exec(&self, io: Io, sql: str): Error!void {
 
 /// Begins a deferred transaction (BEGIN). Fails as Exec does.
 export Db.Begin(&self, io: Io): Error!void {
-    try self.Exec(io, "BEGIN")
+    try self.ExecCached(io, "BEGIN")
 }
 
 /// Begins an immediate write transaction (BEGIN IMMEDIATE), acquiring the
 /// write lock up front so concurrent writers serialize cleanly under WAL.
 /// Fails as Exec does.
 export Db.BeginImmediate(&self, io: Io): Error!void {
-    try self.Exec(io, "BEGIN IMMEDIATE")
+    try self.ExecCached(io, "BEGIN IMMEDIATE")
 }
 
 /// Commits the active transaction (COMMIT). Fails as Exec does.
 export Db.Commit(&self, io: Io): Error!void {
-    try self.Exec(io, "COMMIT")
+    try self.ExecCached(io, "COMMIT")
 }
 
 /// Rolls back the active transaction (ROLLBACK). Fails as Exec does.
 export Db.Rollback(&self, io: Io): Error!void {
-    try self.Exec(io, "ROLLBACK")
+    try self.ExecCached(io, "ROLLBACK")
 }
 
 /// Sets SQLite's busy timeout in milliseconds (0 or less disables waiting).
@@ -573,8 +600,9 @@ export Db.Close(self) {
     } else {
         _ = CloseJob(args)
     }
-    // The authorizer's gate outlives the connection that read it.
+    // The authorizer's gate and the progress handler's Watch outlive the connection that read them.
     StrictGateFree(raw.Of(&self))
+    WatchFree(raw.Of(&self))
     g.Unlock()
     unsafe "self.h has been closed and all borrows ended" {
         raw.Forget(self)
@@ -720,8 +748,10 @@ export Stmt.ClearBindings(mut self) {
 /// Runs the statement to its next row: true with a row, false when done.
 /// Fails with Busy when another connection holds a lock it needs,
 /// Canceled in a cancelled scope or while waiting for the connection lock or
-/// blocking pool, and with sqlite's code otherwise. On native Ios the step
-/// executes on runtime.Blocking off the M:N carriers.
+/// blocking pool, Interrupted when Db.Interrupt or the connection's time or
+/// instruction limit stops the running step, and with sqlite's code
+/// otherwise. On native Ios the step executes on runtime.Blocking off the
+/// M:N carriers.
 export Stmt.Step(mut self, io: Io): Error!bool {
     g := try self.LockDb(io)
     var h_addr: uint = 0
@@ -729,10 +759,13 @@ export Stmt.Step(mut self, io: Io): Error!bool {
         h_addr = raw.Addr((*self.db).h)
     }
     args := StepJobArgs(io: io, h_addr: h_addr, s_addr: raw.Addr(self.s), rc: 0)
+    WatchArm(self.db, io)
     res := runtime.Blocking(io, args, StepJob) else e {
+        WatchDisarm(self.db)
         g.Unlock()
         fail e
     }
+    WatchDisarm(self.db)
     g.Unlock()
     if res.rc == sqlite3.SqliteRow {
         return true

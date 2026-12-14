@@ -169,6 +169,9 @@ AcceptTcp[C: Share, T: Send](io: Io, h: &Heap, rh: &Heap into ch, l: &net.Listen
                 }
             }
             delay = 0
+            if o.socket_recv_buf_bytes > 0 {
+                st.SetBuffers(o.socket_recv_buf_bytes, 0) else {}
+            }
             if mixed {
                 sem.Acquire(io, 1) else {
                     st.Close()
@@ -621,9 +624,7 @@ ServeConnLoop[C: Share, T: Send](conn: &Mutex[?net.Conn], heap: &Heap, io: Io, o
                             break
                         }
                     }
-                    for x in 0..k {
-                        body[bn + x] = rb[s + x]
-                    }
+                    (mut body[bn..bn + k]).CopyFrom(rb[s..s + k])
                     bn += k
                     s += k
                     st.size -= k
@@ -652,9 +653,9 @@ ServeConnLoop[C: Share, T: Send](conn: &Mutex[?net.Conn], heap: &Heap, io: Io, o
             }
         } else {
             for bn < length {
-                if s == e && bn == body.Len() {
-                    // No room and nothing buffered: read into rb, so the
-                    // arena grows only for bytes that came.
+                if s == e && body.Len() == 0 {
+                    // Read first body bytes into rb so a declared Content-Length
+                    // commits no arena memory before its bytes arrive.
                     s = 0
                     e = 0
                     top := if length - bn > HeadBuf { HeadBuf } else { length - bn }
@@ -664,23 +665,21 @@ ServeConnLoop[C: Share, T: Send](conn: &Mutex[?net.Conn], heap: &Heap, io: Io, o
                     }
                     e = n
                 }
-                if bn == body.Len() {
-                    body = GrowFor(&arena, body[0..bn], length - bn) else {
+                if body.Len() == 0 {
+                    body = arena.BytesUninit(length) else {
                         ConnErrorReply(conn, io, mut wb, &arena, o.request_header, 500)
                         return
                     }
                 }
                 if s < e {
                     // The bytes after the head that the buffer holds.
-                    k := if e - s > body.Len() - bn { body.Len() - bn } else { e - s }
-                    for x in 0..k {
-                        body[bn + x] = rb[s + x]
-                    }
+                    k := if e - s > length - bn { length - bn } else { e - s }
+                    (mut body[bn..bn + k]).CopyFrom(rb[s..s + k])
                     s += k
                     bn += k
                     continue
                 }
-                n := BodyRead(conn, io, mut body[bn..body.Len()], o)
+                n := BodyRead(conn, io, mut body[bn..length], o)
                 if n == 0 {
                     return
                 }

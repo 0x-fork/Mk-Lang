@@ -3,7 +3,8 @@
 // What: single-carrier tests RT-HeapClasses, RT-HeapHuge, RT-HeapHugeGrow,
 // RT-HeapHugeGrowModel, RT-HeapHugeBudget,
 // RT-HeapResizeInPlace, RT-HeapOOM, RT-F16-HeapZero, RT-Heap-ClassIndex,
-// RT-Heap-RunIn and RT-Heap-PathEdges, run by mk test over std.
+// RT-Heap-RunIn, RT-Heap-PathEdges and RT-Heap-HeldFor, run by mk test
+// over std.
 // How: the computed class and run search are checked against the first,
 // linear versions (ClassIndexScan, RunScan) for every size and alignment. A
 // commit-limit failure is not tested here: std.sys does not expose the
@@ -371,6 +372,58 @@ test "RT-Heap-PathEdges every size at the small, large and huge boundaries, and 
                 Assert(HbCheck(size, align))
             }
         }
+    }
+}
+
+// HfCheck allocates size bytes at align and checks HeapBlockFor's figure
+// against HeapHeld's for the block: equal, and equal to HeapUsable's but
+// for a huge block, whose lead is counted too. A zero-size request at an
+// align under 4 MiB gives the dangling pointer, which holds 0.
+HfCheck(size: int, align: int): bool {
+    p := HeapAlloc(size, align)
+    if raw.IsNull(p) {
+        return false
+    }
+    held := HeapHeld(p, align)
+    usable := HeapUsable(p, align)
+    want := HeapBlockFor(size, align)
+    huge := align > 4096 || size > LargeMax || (size <= 0 && align >= SegBytes)
+    ok := held == want && held >= size && (if huge { held > usable } else { held == usable })
+    HeapFree(p, size, align)
+    return ok
+}
+
+test "RT-Heap-HeldFor HeapBlockFor gives HeapHeld's figure for every small size, the path edges at every alignment, and huge blocks" {
+    for size in 1..SmallMax + 1 {
+        Assert(HfCheck(size, 8))
+    }
+    for size in [0, 1, 15, 16, 17, 100, 128, 129, 4095, 4096, 4097, SmallMax - 1, SmallMax, SmallMax + 1, 8270,
+        PageBytes - 1, PageBytes, PageBytes + 1, LargeMax - 1, LargeMax, LargeMax + 1, (3 << 20) + 100] {
+        var align := 1
+        for align <= 4096 {
+            Assert(size == 0 || HfCheck(size, align))
+            align *= 2
+        }
+    }
+    for align in [8192, PageBytes, PageBytes * 2, 1 << 20, 2 << 20, SegBytes] {
+        for size in [0, 1, 100, PageBytes, (3 << 20) + 1] {
+            Assert((size == 0 && align < SegBytes) || HfCheck(size, align))
+        }
+    }
+    // What HeapAlloc answers with no block holds nothing.
+    Assert(HeapBlockFor(0, 8) == 0 && HeapBlockFor(-1, 64) == 0)
+    Assert(HeapBlockFor(16, 0) == 0 && HeapBlockFor(16, 3) == 0 && HeapBlockFor(16, MaxAlign * 2) == 0)
+    Assert(HeapBlockFor((1 << 46) + 1, 8) == 0)
+    Assert(HeapHeld(HeapAlloc(0, 8), 8) == 0)
+    // A huge block grown in place counts its growth.
+    n := (3 << 20) + 100
+    p := HeapAlloc(n, 8)
+    before := HeapHeld(p, 8)
+    if HeapResize(p, n, n + (4 << 20), 8) {
+        Assert(HeapHeld(p, 8) >= before + (4 << 20) - PageBytes)
+        HeapFree(p, n + (4 << 20), 8)
+    } else {
+        HeapFree(p, n, 8)
     }
 }
 

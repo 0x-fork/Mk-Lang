@@ -65,10 +65,13 @@ export Stmt.StepRow(mut self, io: Io, a: &Arena, max_bytes: int): Error!RowStep 
         h_addr = raw.Addr((*self.db).h)
     }
     args := StepJobArgs(io: io, h_addr: h_addr, s_addr: raw.Addr(self.s), rc: 0)
+    WatchArm(self.db, io)
     res := runtime.Blocking(io, args, StepJob) else e {
+        WatchDisarm(self.db)
         g.Unlock()
         fail e
     }
+    WatchDisarm(self.db)
     if res.rc == sqlite3.SqliteDone {
         g.Unlock()
         return RowStep.Done

@@ -292,3 +292,70 @@ Db.PrepareCachedAs(&self, a: &Arena, io: Io, sql: str, strict: bool): Error!Stmt
         return Stmt(s: raw.FromAddr[sqlite3.Sqlite3Stmt](res.stmt_addr), db: raw.Of(self), io: io, cached: kept + 1)
     }
 }
+
+// ReleaseCachedStmt resets or finalizes stmt after ExecCached under self's lock.
+ReleaseCachedStmt(db: *Db, io: Io, stmt: *sqlite3.Sqlite3Stmt, hit: int) {
+    slot := PushCallIo(io.NoCancel())
+    unsafe "db is live and its connection lock is held" {
+        if hit >= 0 {
+            _ = sqlite3.sqlite3_reset(stmt)
+            CacheRelease(db, hit)
+        } else {
+            _ = sqlite3.sqlite3_finalize(stmt)
+        }
+    }
+    PopCallIo(slot)
+}
+
+// Db.ExecCached executes a single parameterless SQL statement (such as BEGIN
+// IMMEDIATE, COMMIT, or ROLLBACK) using the connection's statement cache.
+Db.ExecCached(&self, io: Io, sql: str): Error!void {
+    if sql.Len() > MaxSqlBytes {
+        fail Sqlite(code: CodeTooBig)
+    }
+    hash := CacheHash(sql, false)
+    g := try self.Lock(io)
+    var hit := CacheTake(raw.Of(self), sql, hash, false)
+    var stmt := raw.Null[sqlite3.Sqlite3Stmt]()
+    if hit >= 0 {
+        unsafe "the cache is only read under the connection lock, still held here" {
+            stmt = (*(*raw.Of(self)).cache).entries[hit].stmt
+        }
+    } else {
+        var sql_addr: uint = 0
+        unsafe "sql bytes stay live in this frame until Blocking returns" {
+            sql_addr = raw.Addr(raw.StrData(sql))
+        }
+        pargs := PrepareJobArgs(io: io, h_addr: raw.Addr(self.h), sql_addr: sql_addr, sql_len: Trunc[i32](sql.Len()), gate_addr: 0, stmt_addr: 0, rc: 0)
+        pres := runtime.Blocking(io, pargs, PrepareJob) else e {
+            g.Unlock()
+            fail e
+        }
+        if pres.rc != sqlite3.SqliteOk {
+            g.Unlock()
+            fail Fail(pres.rc)
+        }
+        if pres.stmt_addr == 0 {
+            g.Unlock()
+            fail Misuse
+        }
+        unsafe "pres.stmt_addr is a live sqlite3_stmt the job prepared" {
+            stmt = raw.FromAddr[sqlite3.Sqlite3Stmt](pres.stmt_addr)
+            hit = CachePut(raw.Of(self), io, sql, hash, false, stmt)
+        }
+    }
+    sargs := StepJobArgs(io: io, h_addr: raw.Addr(self.h), s_addr: raw.Addr(stmt), rc: 0)
+    WatchArm(raw.Of(self), io)
+    sres := runtime.Blocking(io, sargs, StepJob) else e {
+        WatchDisarm(raw.Of(self))
+        ReleaseCachedStmt(raw.Of(self), io, stmt, hit)
+        g.Unlock()
+        fail e
+    }
+    WatchDisarm(raw.Of(self))
+    ReleaseCachedStmt(raw.Of(self), io, stmt, hit)
+    g.Unlock()
+    if sres.rc != sqlite3.SqliteDone && sres.rc != sqlite3.SqliteRow {
+        fail Fail(sres.rc)
+    }
+}

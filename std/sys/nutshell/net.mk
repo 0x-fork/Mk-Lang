@@ -19,6 +19,30 @@ export TestSkipOff(): bool {
     return true
 }
 
+/// SkipSockets has std/sys/linux's contract; always false here.
+/// O(1); allocates nothing.
+export SkipSockets(): bool {
+    return false
+}
+
+/// SocketRecvNow has std/sys/linux's contract; this placeholder fails with Unsupported.
+/// O(1); allocates nothing.
+export SocketRecvNow(h: uint, buf: *u8, len: int): OsResult {
+    return Unsupported()
+}
+
+/// SocketSendNow has std/sys/linux's contract; this placeholder fails with Unsupported.
+/// O(1); allocates nothing.
+export SocketSendNow(h: uint, buf: *u8, len: int): OsResult {
+    return Unsupported()
+}
+
+/// SocketSendVNow has std/sys/linux's contract; this placeholder fails with Unsupported.
+/// O(1); allocates nothing.
+export SocketSendVNow(h: uint, iov: *u8, count: int): OsResult {
+    return Unsupported()
+}
+
 /// SocketOpenUdp has std/sys/linux's contract; this placeholder fails with Other.
 /// O(1); allocates nothing.
 export SocketOpenUdp(family: u16): OsResult {

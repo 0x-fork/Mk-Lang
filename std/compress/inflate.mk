@@ -78,15 +78,14 @@ NewDec(ip: int, op: int): Dec {
 // Le64 is the 8 bytes of b at i as a little-endian word: one sub-slice of
 // constant length, which LLVM folds into one unaligned load.
 Le64(b: []u8, i: int): u64 {
-    w := b[i..b.Len()][0..8]
+    w := b[i..i + 8]
     return u64(w[0]) | (u64(w[1]) << 8) | (u64(w[2]) << 16) | (u64(w[3]) << 24) |
         (u64(w[4]) << 32) | (u64(w[5]) << 40) | (u64(w[6]) << 48) | (u64(w[7]) << 56)
 }
 
 // PutLe64 stores x little-endian at out[i..i + 8].
 PutLe64(out: mut []u8, i: int, x: u64) {
-    t := mut out[i..out.Len()]
-    w := mut t[0..8]
+    w := mut out[i..i + 8]
     w[0] = Trunc[u8](x)
     w[1] = Trunc[u8](x >> 8)
     w[2] = Trunc[u8](x >> 16)

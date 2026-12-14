@@ -42,7 +42,7 @@ const LineBuf = 8192
 struct Line {
     slot: raw.Atomic[*Slot]
     conn: ?net.Conn
-    rb: [8192]u8
+    rb_ptr: *u8
     s: int
     e: int
     mode: int
@@ -57,8 +57,8 @@ struct Line {
 }
 
 // NewLine is an empty Line, on no slot (mem_slot.mk), its connection none.
-NewLine(): Line {
-    return Line(slot: raw.Atomic[*Slot].New(raw.Null[Slot]()), conn: none, rb: [0; 8192], s: 0, e: 0, mode: BodyNone, left: 0, ck: Chunk(state: CkSize, size: 0, digits: 0, off: 0, meta: 0), meta: MetaMax, done: true, failed: false, reuse: true, fresh: true, coded: false)
+NewLine(rb_ptr: *u8): Line {
+    return Line(slot: raw.Atomic[*Slot].New(raw.Null[Slot]()), conn: none, rb_ptr: rb_ptr, s: 0, e: 0, mode: BodyNone, left: 0, ck: Chunk(state: CkSize, size: 0, digits: 0, off: 0, meta: 0), meta: MetaMax, done: true, failed: false, reuse: true, fresh: true, coded: false)
 }
 
 enum Carrier {
@@ -447,7 +447,7 @@ LineRead(l: mut Line, io: Io, dst: mut []u8): Error!int {
         if l.s == l.e {
             try LineFillBuf(l, io)
         }
-        k := try ChunkStep(mut l.ck, l.rb[l.s..l.e], MaxBody, 0, l.meta)
+        k := try ChunkStep(mut l.ck, LineRb(l.rb_ptr)[l.s..l.e], MaxBody, 0, l.meta)
         l.s += k
     }
 }
@@ -466,7 +466,7 @@ const MetaMax = 1048576
 LineTake(l: mut Line, io: Io, dst: mut []u8): Error!int {
     if l.s < l.e {
         k := if dst.Len() > l.e - l.s { l.e - l.s } else { dst.Len() }
-        (mut dst[0..k]).CopyFrom(l.rb[l.s..l.s + k])
+        (mut dst[0..k]).CopyFrom(LineRb(l.rb_ptr)[l.s..l.s + k])
         l.s += k
         return k
     }
@@ -478,7 +478,7 @@ LineTake(l: mut Line, io: Io, dst: mut []u8): Error!int {
 LineFillBuf(l: mut Line, io: Io): Error!void {
     l.s = 0
     l.e = 0
-    n := try LineConnReadFrom(&l.slot, &l.conn, mut l.fresh, io, mut l.rb)
+    n := try LineConnReadFrom(&l.slot, &l.conn, mut l.fresh, io, LineRbMut(l.rb_ptr))
     if n == 0 {
         fail BadRequest(offset: l.ck.off)
     }

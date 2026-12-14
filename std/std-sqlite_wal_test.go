@@ -593,6 +593,58 @@ export Main(sys: &System): sqlite.Error|fs.Error|OutOfMemory|WriteError!void {
 
 const simAcidWant = "det_same true det_diff true now 2026-01-01 00:00:00 del_crash true wal_crash true rand_seeds 25/25\n"
 
+const walCacheSizeProgram = `
+import std.db.sqlite
+import std.fs
+
+ReadCacheSize(db: &sqlite.Db, a: &Arena, io: Io): sqlite.Error!i64 {
+    var st := try db.Prepare(a, io, "PRAGMA cache_size;")
+    defer st.Close()
+    _ = try st.Step(io)
+    return st.Int(0)
+}
+
+ReadWriterCache(pool: &sqlite.WalPool, a: &Arena, io: Io): sqlite.Error!i64 {
+    w := try pool.Writer(io)
+    defer w.Release()
+    return try ReadCacheSize(w.Db(), a, io)
+}
+
+ReadReaderCache(pool: &sqlite.WalPool, a: &Arena, io: Io): sqlite.Error!i64 {
+    r := try pool.Reader(io)
+    defer r.Release()
+    return try ReadCacheSize(r.Db(), a, io)
+}
+
+export Main(sys: &System): sqlite.Error|WriteError!void {
+    fs.Remove(sys.io, "wal_cache.db") else {}
+    fs.Remove(sys.io, "wal_cache.db-wal") else {}
+    var opts := sqlite.DefaultWalOptions
+    opts.readers = 2
+    opts.cache_size_kib = 2048
+    opts.hardened = true
+    pool := try sqlite.WalPool.Open(sys.heap, sys.arena, sys.io, "wal_cache.db", &opts)
+    defer pool.Close()
+    wc := try ReadWriterCache(&pool, sys.arena, sys.io)
+    rc := try ReadReaderCache(&pool, sys.arena, sys.io)
+    try sys.Print("writer {w} reader {r}\n", (w: wc, r: rc))
+}
+`
+
+const walCacheSizeWant = "writer -2048 reader -2048\n"
+
+// TestStdSqlite_WalCacheSize verifies WalOptions.cache_size_kib configures
+// PRAGMA cache_size on both writer and reader connections even when hardened.
+func TestStdSqlite_WalCacheSize(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the program is built for x86_64-windows")
+	}
+	r := newSqliteRoot(t, walCacheSizeProgram, true, "[]")
+	if got := r.run(t); got != walCacheSizeWant {
+		t.Errorf("wal cache_size:\ngot:\n%s\nwant:\n%s", got, walCacheSizeWant)
+	}
+}
+
 // TestStdSqlite_WalConcurrency verifies 1 WAL writer + 8 concurrent WAL readers
 // running over WalPool with zero Busy failures and snapshot consistency.
 func TestStdSqlite_WalConcurrency(t *testing.T) {

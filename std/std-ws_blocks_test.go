@@ -4,10 +4,10 @@
 // How: each block runs in a child process; Linux runs go through WSL.
 
 // Runs std.websocket's test blocks (websocket/tests_frame.mk, tests_conn.mk,
-// tests_sweep.mk and tests_fail.mk: RFC 6455's examples, the frame and
-// handshake checks, the connection under std.sim, the sweep of a cancel at
-// every await point of Recv, Send, Dial and Accept, and the failed
-// connection seen across tasks) under
+// tests_sweep.mk, tests_fail.mk and tests_sendmany.mk: RFC 6455's examples,
+// the frame and handshake checks, the connection under std.sim, the sweep of
+// a cancel at every await point of Recv, Send, Dial and Accept, the failed
+// connection seen across tasks, and batched and pre-framed sends) under
 // the real `mk test`, each block in a child process with the counting
 // heap, at 1 and 16 carriers in dev and at 16 in release. On x86_64-linux
 // (MK_LINUX=1, under tools/wsl-lock.ps1 with -p 1) at 16 carriers, under
@@ -24,7 +24,7 @@ import (
 )
 
 // wsBlockFiles are the files whose blocks these tests run.
-var wsBlockFiles = []string{"websocket/tests_frame.mk", "websocket/tests_conn.mk", "websocket/tests_accept.mk", "websocket/tests_deflate.mk", "websocket/tests_sweep.mk", "websocket/tests_fail.mk"}
+var wsBlockFiles = []string{"websocket/tests_frame.mk", "websocket/tests_conn.mk", "websocket/tests_accept.mk", "websocket/tests_deflate.mk", "websocket/tests_sweep.mk", "websocket/tests_fail.mk", "websocket/tests_sendmany.mk"}
 
 // wsJudge fails t unless every block of wsBlockFiles passed in out.
 func wsJudge(t *testing.T, where, out string, status int) {

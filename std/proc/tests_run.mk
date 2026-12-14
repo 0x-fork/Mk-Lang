@@ -328,7 +328,7 @@ test "Run: a child that writes for ever is killed at the limit" (sys: &System) {
     }
 }
 
-test "Run: a missing program, empty args and an empty args[0] are NotFound" (sys: &System) {
+test "Run: a missing program and empty args are NotFound" (sys: &System) {
     var got := 0
     var a: [2]str = ["mk-no-such-program", "x"]
     _ = Run(sys.arena, sys.io, &a, b"in", 10) else e {
@@ -342,13 +342,17 @@ test "Run: a missing program, empty args and an empty args[0] are NotFound" (sys
             got += 1
         }
     }
-    var empty: [1]str = [""]
-    _ = Run(sys.arena, sys.io, &empty, b"", 10) else e {
-        if PtName(e) == "NotFound" {
-            got += 1
-        }
+    Assert(got == 2)
+}
+
+test "Run: an empty args[0] runs this program again, the rest of args passed through" (sys: &System) {
+    if sys.args.Len() > 2 {
+        PtChild(sys)
     }
-    Assert(got == 3)
+    var a: [6]str = ["", sys.args[1], "gen", "5", "3", "7"]
+    r := Run(sys.arena, sys.io, &a, b"", 100).Must()
+    Assert(r.code == 7 && r.stdout.Len() == 5 && r.stderr.Len() == 3)
+    Assert(PtIsPattern(r.stdout) && PtIsPattern(r.stderr))
 }
 
 // PtRunCancel runs a sleeping child; got: 1 Canceled, 2 anything else.

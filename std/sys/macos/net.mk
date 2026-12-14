@@ -39,6 +39,39 @@ export TestSkipOff(): bool {
     return true
 }
 
+/// SkipSockets is Windows' IFS skip-on-success check; always false on macOS.
+/// O(1); allocates nothing.
+export SkipSockets(): bool {
+    return false
+}
+
+/// SocketRecvNow is Windows' non-blocking WSARecv fast path; unsupported on macOS.
+/// O(1); allocates nothing.
+export SocketRecvNow(h: uint, buf: *u8, len: int): OsResult {
+    _ = h
+    _ = buf
+    _ = len
+    return FailWith(core.SysErr.Unsupported)
+}
+
+/// SocketSendNow is Linux's non-blocking sendto fast path; unsupported on macOS.
+/// O(1); allocates nothing.
+export SocketSendNow(h: uint, buf: *u8, len: int): OsResult {
+    _ = h
+    _ = buf
+    _ = len
+    return FailWith(core.SysErr.Unsupported)
+}
+
+/// SocketSendVNow is Linux's non-blocking sendmsg fast path; unsupported on macOS.
+/// O(1); allocates nothing.
+export SocketSendVNow(h: uint, iov: *u8, count: int): OsResult {
+    _ = h
+    _ = iov
+    _ = count
+    return FailWith(core.SysErr.Unsupported)
+}
+
 /// SocketOpenUdp makes a UDP socket of family for the poller:
 /// close-on-exec, SO_NOSIGPIPE, non-blocking and registered on kqueue,
 /// dual-stack for Inet6, as SocketOpen's TCP sockets. value is the fd.

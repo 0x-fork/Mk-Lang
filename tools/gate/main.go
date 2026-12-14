@@ -208,7 +208,7 @@ type timingRun struct {
 // rtsTimingBlocks and internal/driver's stdTimingBlocks are the same list.
 const timingBlocks = "RT-Bench-DeepChain|RT-Bench-SleepDepth|RT-Bench-CancelWaiters|RT-DeepChain-Cancel|RT-DeepChain-Fail|RT-DeepChain-Join|" +
 	"RT-R17-CancelLevel|RT-R17-CancelNested|RT-R17-FirstErrorWins|RT-Signal-Cancel|RT-Pool-CancelQueued|RT-Io-CancelInFlight|" +
-	"RT-F13-PoolCancelNoBleed|RT-F13-PoolCancelEarly|RT-MN-ReapClear|RT-Linger-Ends|RT-HeapPurge-Idle"
+	"RT-F13-PoolCancelNoBleed|RT-F13-PoolCancelEarly|RT-MN-ReapClear|RT-Linger-Ends|RT-HeapPurge-Idle|RT-Bench-HrSleepP99"
 
 // timingRuns are the tests gated on MK_TIMING=1. Add a row with each new
 // gated test.

@@ -187,6 +187,61 @@ export WriteOnce(h: uint, data: []u8, pos: i64): OsResult {
     return if e != 0 { Fail(e) } else { Ok(i64(done)) }
 }
 
+/// ReadAtDirect reads up to buf.Len() bytes of synchronous handle h at off >= 0
+/// without saving or restoring the OS file pointer (one ReadFile syscall).
+/// Falls back to ReadOnce on non-positioned calls or overlapped handles.
+export ReadAtDirect(h: uint, buf: mut []u8, pos: i64): OsResult {
+    if pos < 0 {
+        return ReadOnce(h, buf, pos)
+    }
+    var n := buf.Len()
+    if n > MaxIo {
+        n = MaxIo
+    }
+    var done: u32 = 0
+    var ov := Overlapped(pos)
+    unsafe "kernel32; buf holds n bytes; h is a synchronous handle" {
+        ovp := raw.PtrCast[u64, u8](raw.DataMut(mut ov))
+        if ReadFile(h, raw.DataMut(buf), Trunc[u32](n), raw.OfMut(mut done), ovp) == 0 {
+            e := GetLastError()
+            if e == ErrorHandleEof || e == ErrorBrokenPipe {
+                return Ok(0)
+            }
+            if e == WsaIoPending {
+                return ReadOnce(h, buf, pos)
+            }
+            return ReadFail(h, e)
+        }
+    }
+    return Ok(i64(done))
+}
+
+/// WriteAtDirect writes up to data.Len() bytes of synchronous handle h at
+/// pos >= 0 without saving or restoring the OS file pointer (one WriteFile syscall).
+/// Falls back to WriteOnce on non-positioned calls or overlapped handles.
+export WriteAtDirect(h: uint, data: []u8, pos: i64): OsResult {
+    if pos < 0 {
+        return WriteOnce(h, data, pos)
+    }
+    var n := data.Len()
+    if n > MaxIo {
+        n = MaxIo
+    }
+    var done: u32 = 0
+    var ov := Overlapped(pos)
+    unsafe "kernel32; data holds n bytes; h is a synchronous handle" {
+        ovp := raw.PtrCast[u64, u8](raw.DataMut(mut ov))
+        if WriteFile(h, raw.Data(data), Trunc[u32](n), raw.OfMut(mut done), ovp) == 0 {
+            e := GetLastError()
+            if e == WsaIoPending {
+                return WriteOnce(h, data, pos)
+            }
+            return Fail(e)
+        }
+    }
+    return Ok(i64(done))
+}
+
 // PosIo reads (write false) or writes n bytes at p at offset pos; it
 // returns 0 or the Win32 error, and the count. It gives one contract on
 // every handle, that of pread and pwrite:

@@ -48,6 +48,7 @@ var stdErrorCodes = []struct {
 	{"std.csv.Quote", 1800238900},
 	{"std.csv.TooLarge", 1852369524},
 	{"std.db.sqlite.Busy", 1286049393},
+	{"std.db.sqlite.Interrupted", 374215246},
 	{"std.db.sqlite.Misuse", 1381335837},
 	{"std.db.sqlite.Sqlite", 1103757409},
 	{"std.dl.BadName", 370562714},

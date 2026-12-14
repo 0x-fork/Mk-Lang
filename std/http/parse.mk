@@ -81,17 +81,17 @@ struct Chunk {
 /// Reads one request from r into a: the head, then a Content-Length or
 /// chunked body. Use it to read requests from a stream of your own; Serve
 /// and ServeWith read theirs the same way. O(n) in the request's bytes;
-/// the head and the body are allocated in a. A Content-Length body takes
-/// buffers of 16 KiB and then doubling, up to about three times its size;
-/// a chunked body, whose size is not known before its end, the same up to
-/// about four times its size (at least 16 KiB). The request's fields are
+/// the head and the body are allocated in a. A Content-Length body pre-sizes
+/// its buffer to its declared length (bounded by limit); a chunked body,
+/// whose size is not known before its end, takes buffers of 64 KiB and then
+/// doubling, up to about four times its size. The request's fields are
 /// views of its head in a.
 ///
 /// The head is read one line per Reader.Until, from the reader's buffer,
 /// never a byte past the head's blank line, so no byte of a pipelined next
-/// request is taken. The body grows into a buffer as its bytes arrive
-/// (from 16 KiB, doubling), so a declared length or chunk size commits no
-/// memory before its bytes come.
+/// request is taken. A chunked body grows into a buffer as its bytes arrive
+/// (from 64 KiB, doubling), so a chunk size commits no memory before its
+/// bytes come.
 ///
 /// Errors: limit bounds the head plus the body's bytes, and one byte over
 /// is TooLarge. End of input before the first byte is Closed, and end
@@ -119,20 +119,33 @@ export ReadRequest(a: &Arena, io: Io, r: mut Reader, limit: int): Error!Request 
     return Request(method: h.method, path: h.path, query: h.query, headers: h.headers, params: List[Header].New(a).Done()[..], body: body[..])
 }
 
-// BodyStep is the first buffer a body is read into; it doubles from there
-// up to the length still to come (GrowFor).
-const BodyStep = 16384
+// BodyStep is the first buffer a chunked or unknown-length body is read
+// into; it doubles from there up to the length still to come (GrowFor).
+const BodyStep = 65536
 
-// ReadBody reads exactly n bytes from r into a buffer in a that grows as
-// they arrive (GrowFor); fewer is BadRequest at base plus the bytes read.
+// ReadBody reads exactly n bytes from r into a buffer of length n in a
+// (n is already bounded by limit); the buffer is allocated only once the
+// first body byte arrives, avoiding memory commitment on stalled headers.
+// Fewer than n bytes is BadRequest at base plus the bytes read.
 ReadBody(a: &Arena, io: Io, r: mut Reader, n: int, base: int): Error![]u8 from a {
-    var b := try a.Slice[u8](0)
-    var bn := 0
+    if n <= 0 {
+        empty := try a.Slice[u8](0)
+        return empty[..]
+    }
+    var first: [4096]u8 = [0; 4096]
+    top := if n < 4096 { n } else { 4096 }
+    got0 := r.Read(mut first[0..top]) else {
+        try CancelCheck(io)
+        fail ReadError
+    }
+    if got0 == 0 {
+        fail BadRequest(offset: base)
+    }
+    var b := try a.Slice[u8](n)
+    (mut b[0..got0]).CopyFrom(first[0..got0])
+    var bn := got0
     for bn < n {
-        if bn == b.Len() {
-            b = try GrowFor(a, b[0..bn], n - bn)
-        }
-        got := r.Read(mut b[bn..b.Len()]) else {
+        got := r.Read(mut b[bn..n]) else {
             try CancelCheck(io)
             fail ReadError
         }
@@ -154,7 +167,7 @@ GrowFor(a: &Arena, old: []u8, left: int): OutOfMemory!mut []u8 from a {
     if c > old.Len() + left {
         c = old.Len() + left
     }
-    nb := try a.Slice[u8](c)
+    nb := try a.BytesUninit(c)
     (mut nb[0..old.Len()]).CopyFrom(old)
     return nb
 }
@@ -694,7 +707,7 @@ GrowBytes(a: &Arena, old: []u8, need: int): OutOfMemory!mut []u8 from a {
     if c < need {
         c = need
     }
-    nb := try a.Slice[u8](c)
+    nb := try a.BytesUninit(c)
     (mut nb[0..old.Len()]).CopyFrom(old)
     return nb
 }
