@@ -861,6 +861,14 @@ export ServerFrame.Len(&self): int
 
 The frame's length on the wire, header and payload. O(1).
 
+### `ServerFrame.PayloadLen`
+
+```
+export ServerFrame.PayloadLen(&self): int
+```
+
+The frame's payload length on the wire (excluding its WebSocket header). O(1).
+
 ### `TooLarge`
 
 ```

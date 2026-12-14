@@ -1127,6 +1127,18 @@ Emits the final block and 4-byte XXH64 content checksum and consumes the
 ZstdEncoder. Does not flush w. On WriteError the encoder stays the caller's
 to Abandon.
 
+### `ZstdEncoder.FinishReuse`
+
+```
+export ZstdEncoder.FinishReuse(mut self, w: mut Writer): WriteError!void
+```
+
+- Errors: WriteError
+
+Emits the final block and 4-byte XXH64 content checksum, then resets the
+ZstdEncoder for a new frame while preserving its allocated buffers and
+advancing the table base to avoid zero-filling match tables.
+
 ### `ZstdEncoder.Flush`
 
 ```
@@ -1164,5 +1176,40 @@ export ZstdEncoder.Write(mut self, w: mut Writer, data: []u8): WriteError!void
 Compresses data into the Zstandard frame, emitting a block whenever 128 KiB
 of uncompressed input accumulates. Fails with WriteError when w fails and
 on every subsequent Write, Flush or Finish.
+
+### `ZstdScratch`
+
+```
+export mut view struct ZstdScratch
+```
+
+Reusable scratch buffers for repeated RFC 8878 Zstandard compression at
+a fixed level. Keeps match tables and temporary buffers in its arena and
+advances a base offset between frames so double-hash levels (1 to 3) avoid
+zero-filling hash tables on every call.
+
+### `ZstdScratch.Compress`
+
+```
+export ZstdScratch.Compress(mut self, out_arena: &Arena, data: []u8): OutOfMemory![]u8 from out_arena
+```
+
+- Flows: The result borrows from out_arena.
+- Errors: OutOfMemory
+
+Compresses data into out_arena using self's persistent match tables and
+scratch buffers. Fails only with OutOfMemory.
+
+### `ZstdScratch.New`
+
+```
+export ZstdScratch.New(a: &Arena, level: int): OutOfMemory!ZstdScratch from a
+```
+
+- Flows: The result borrows from a.
+- Errors: OutOfMemory
+
+Allocates reusable Zstandard compression buffers in a for level.
+Fails only with OutOfMemory.
 
 <!-- api:end -->

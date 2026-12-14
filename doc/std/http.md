@@ -1201,17 +1201,17 @@ export ReadRequest(a: &Arena, io: Io, r: mut Reader, limit: int): Error!Request 
 Reads one request from r into a: the head, then a Content-Length or
 chunked body. Use it to read requests from a stream of your own; Serve
 and ServeWith read theirs the same way. O(n) in the request's bytes;
-the head and the body are allocated in a. A Content-Length body takes
-buffers of 16 KiB and then doubling, up to about three times its size;
-a chunked body, whose size is not known before its end, the same up to
-about four times its size (at least 16 KiB). The request's fields are
+the head and the body are allocated in a. A Content-Length body pre-sizes
+its buffer to its declared length (bounded by limit); a chunked body,
+whose size is not known before its end, takes buffers of 64 KiB and then
+doubling, up to about four times its size. The request's fields are
 views of its head in a.
 
 The head is read one line per Reader.Until, from the reader's buffer,
 never a byte past the head's blank line, so no byte of a pipelined next
-request is taken. The body grows into a buffer as its bytes arrive
-(from 16 KiB, doubling), so a declared length or chunk size commits no
-memory before its bytes come.
+request is taken. A chunked body grows into a buffer as its bytes arrive
+(from 64 KiB, doubling), so a chunk size commits no memory before its
+bytes come.
 
 Errors: limit bounds the head plus the body's bytes, and one byte over
 is TooLarge. End of input before the first byte is Closed, and end
@@ -1718,6 +1718,8 @@ Fields:
   instead of buffering them into Request.body before invoking the handler.
   When true, Request.body is empty and body_bytes is enforced as the
   handler reads. Default false.
+- `socket_recv_buf_bytes: int`: Socket SO_RCVBUF size in bytes applied to each accepted TCP connection
+  when positive; 0 leaves the OS default unchanged.
 
 ### `Status`
 

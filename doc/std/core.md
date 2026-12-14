@@ -1424,6 +1424,20 @@ the last block bumped, or a block that has a chunk of its own while
 that chunk is the arena's newest; any other block stays until Reset or
 Free.
 
+### `Arena.BytesUninit`
+
+```
+export Arena.BytesUninit(&self, n: int): OutOfMemory!mut []u8
+```
+
+- Flows: The result borrows from self.
+- Errors: OutOfMemory
+
+A writable slice of n uninitialized bytes in the arena; contents are
+indeterminate (every byte pattern is a valid u8). Panics (code 8) when
+n < 0; fails with OutOfMemory when no chunk can be had. O(1); allocates
+n bytes without zero-filling at runtime.
+
 ### `Arena.Dup`
 
 ```

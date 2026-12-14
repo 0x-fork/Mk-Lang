@@ -4,6 +4,12 @@
 package lsp
 
 var surfaceDocs2 = map[string]surfaceDoc{
+	"Passed.Adopt":                      {Module: "std.net", Lines: []string{"Passed.Adopt(p: rt.Passed): Passed"}},
+	"Passed.Close":                      {Module: "std.net", Lines: []string{"Passed.Close(self)"}},
+	"Path.AsBytes":                      {Module: "", Lines: []string{"Path.AsBytes(&self): []u8 from self.bytes"}},
+	"Path.Base":                         {Module: "", Lines: []string{"Path.Base(&self): Path from self.bytes"}},
+	"Path.Format":                       {Module: "", Lines: []string{"Path.Format(&self, w: mut Writer): WriteError!void"}},
+	"Path.Join":                         {Module: "", Lines: []string{"Path.Join(&self, a: &Arena, part: str): OutOfMemory!Path from a"}},
 	"Path.New":                          {Module: "", Lines: []string{"Path.New(a: &Arena, bytes: []u8): OutOfMemory!Path from a"}},
 	"Path.Parent":                       {Module: "", Lines: []string{"Path.Parent(&self): ?Path from self.bytes"}},
 	"Path.Str":                          {Module: "", Lines: []string{"Path.Str(&self): ?str from self.bytes"}},
@@ -305,6 +311,9 @@ var surfaceDocs2 = map[string]surfaceDoc{
 	"StackSize":                         {Module: "", Lines: []string{"enum StackSize"}},
 	"Status":                            {Module: "std.proc", Lines: []string{"struct Status", "error Status(code: int)"}},
 	"Std":                               {Module: "std.term", Lines: []string{"enum Std"}},
+	"StdStream":                         {Module: "std.proc", Lines: []string{"enum StdStream"}},
+	"StdStream.Line":                    {Module: "std.proc", Lines: []string{"StdStream.Line(self, io: Io, text: str): WriteError|OutOfMemory!void"}},
+	"StdStream.Write":                   {Module: "std.proc", Lines: []string{"StdStream.Write(self, io: Io, data: []u8): WriteError!void"}},
 	"Stdio":                             {Module: "std.proc", Lines: []string{"enum Stdio"}},
 	"Stmt.BindBlob":                     {Module: "std.db.sqlite", Lines: []string{"Stmt.BindBlob(mut self, i: int, data: []u8): sqlite.Error!void"}},
 	"Stmt.BindFloat":                    {Module: "std.db.sqlite", Lines: []string{"Stmt.BindFloat(mut self, i: int, v: f64): sqlite.Error!void"}},
@@ -895,13 +904,4 @@ var surfaceDocs2 = map[string]surfaceDoc{
 	"compress.Inflater.NewGzip":         {Module: "std.compress", Lines: []string{"Inflater.NewGzip(a: &Arena): Inflater"}},
 	"compress.Inflater.NewZlib":         {Module: "std.compress", Lines: []string{"Inflater.NewZlib(a: &Arena): Inflater"}},
 	"compress.Inflater.Read":            {Module: "std.compress", Lines: []string{"Inflater.Read(mut self, r: mut Reader, buf: mut []u8): compress.Error|ReadError!int"}},
-	"compress.Inflater.Reader":          {Module: "std.compress", Lines: []string{"Inflater.Reader(mut self, r: mut Reader, buf: mut []u8): Reader from self, r, buf"}},
-	"compress.TooLarge":                 {Module: "std.compress", Lines: []string{"error TooLarge"}},
-	"compress.Truncated":                {Module: "std.compress", Lines: []string{"error Truncated"}},
-	"compress.Unzlib":                   {Module: "std.compress", Lines: []string{"compress.Unzlib(a: &Arena, data: []u8, limit: int): compress.Error![]u8 from a"}},
-	"compress.Zlib":                     {Module: "std.compress", Lines: []string{"compress.Zlib(a: &Arena, data: []u8): OutOfMemory![]u8 from a"}},
-	"compress.ZstdCompress":             {Module: "std.compress", Lines: []string{"compress.ZstdCompress(a: &Arena, data: []u8): OutOfMemory![]u8 from a"}},
-	"compress.ZstdCompressLevel":        {Module: "std.compress", Lines: []string{"compress.ZstdCompressLevel(a: &Arena, data: []u8, level: int): OutOfMemory![]u8 from a"}},
-	"compress.ZstdDecoder.Cause":        {Module: "std.compress", Lines: []string{"ZstdDecoder.Cause(&self): ?compress.Error"}},
-	"compress.ZstdDecoder.New":          {Module: "std.compress", Lines: []string{"ZstdDecoder.New(a: &Arena, window_limit: int): ZstdDecoder"}},
 }
