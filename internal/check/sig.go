@@ -444,7 +444,7 @@ func (m *Module) declSig(it *types.Item, x *tctx, s *ast.Signature, body *ast.Bl
 	if s.Cpu != nil {
 		m.cpuClause(it, x, &fd.Sig, s, bodiless && extern) // E1106
 	}
-	fd.Section = m.sectionClause(x, s.Section)
+	fd.Section = m.sectionClause(x, s.Section, true)
 	for _, c := range s.Contracts {
 		if ci := m.itemAt(x.fx, c); ci != types.NoItem {
 			k := types.Requires

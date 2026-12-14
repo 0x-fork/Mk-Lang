@@ -426,7 +426,7 @@ func (m *Module) declareItem(it *types.Item) {
 			d.Type = x.typeOf(n.Type, posPlain)
 		}
 		d.Fuel = m.fuel(x, n.Fuel)
-		d.Section = m.sectionClause(x, n.Section)
+		d.Section = m.sectionClause(x, n.Section, false)
 		it.Decl = d
 		if d.Type != types.NoType { // an untyped const waits for its initializer
 			m.later(it, func() { m.constPlain(it, d.Type) })
@@ -438,7 +438,7 @@ func (m *Module) declareItem(it *types.Item) {
 			m.externVar(it, x, n, d) // never Share-checked, it is no Mk var
 			return
 		}
-		d.Section = m.sectionClause(x, n.Section)
+		d.Section = m.sectionClause(x, n.Section, false)
 		m.later(it, func() { m.globalShare(it, d.Type) })
 	case *ast.TestItem:
 		d := &types.TestDecl{TakesSystem: n.Param != nil}

@@ -16,6 +16,8 @@
 package check
 
 import (
+	"strings"
+
 	"mk/internal/ast"
 	"mk/internal/diag"
 	"mk/internal/source"
@@ -49,7 +51,7 @@ func (m *Module) structAlign(x *tctx, n *ast.StructDecl) uint32 {
 // sectionClause is a section clause's name: 1 to 64 printable
 // ASCII bytes with no space or `"`, else E0706; in a module that pkg.mk's
 // unsafe_modules does not list, E1102. "" when absent or wrong.
-func (m *Module) sectionClause(x *tctx, lit *ast.BasicLit) string {
+func (m *Module) sectionClause(x *tctx, lit *ast.BasicLit, code bool) string {
 	if lit == nil {
 		return ""
 	}
@@ -69,8 +71,36 @@ func (m *Module) sectionClause(x *tctx, lit *ast.BasicLit) string {
 			Text("section", name).Text("reason", "section")
 		return ""
 	}
+	// Mach-O needs both names even when a program uses one spelling
+	// for all targets. No other object format needs a segment prefix.
+	x.rec.target("os")
+	if m.c.cfg.Target.OS == types.OSMacos {
+		var valid bool
+		name, valid = machOSection(name, code)
+		if !valid {
+			x.errorf(diag.E0706, lit.Span(), "Mach-O segment and section names are each 1 to 16 bytes").
+				Text("section", string(raw)).Text("reason", "section")
+			return ""
+		}
+	}
 	m.unsafeModuleOnly(x, lit.Span(), "a section clause")
 	return name
+}
+
+// machOSection supplies the default segment only for a bare name.
+// Preserve explicit placements, including assembler attributes.
+func machOSection(name string, code bool) (string, bool) {
+	const fieldBytes = 16 // segment_command_64.segname and section_64.sectname
+	segment, rest, explicit := strings.Cut(name, ",")
+	if !explicit {
+		segment, rest = "__DATA", name
+		if code {
+			segment = "__TEXT"
+		}
+		name = segment + "," + rest
+	}
+	section, _, _ := strings.Cut(rest, ",")
+	return name, len(segment) > 0 && len(segment) <= fieldBytes && len(section) > 0 && len(section) <= fieldBytes
 }
 
 // unsafeModuleOnly is E1102 for a section clause or an extern var in a

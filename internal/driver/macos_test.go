@@ -247,3 +247,51 @@ func TestMacOSMachOCodeRegion(t *testing.T) {
 		}
 	}
 }
+
+// TestMacOSUserSections checks actual placement as well as retention.
+// No code calls Keep. The pointers require relocations in the data segment.
+func TestMacOSUserSections(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "tables.mk")
+	const manifest = `const Package = pkg.Package(
+    name: "tables",
+    unsafe_modules: ["."],
+    bins: [pkg.Bin(name: "tables", root: ".", subsystem: "console")],
+)
+`
+	if err := os.WriteFile(filepath.Join(dir, "pkg.mk"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const program = `Keep(): int section ".callback" {
+    return 1
+}
+const Table: [1]fn(): int = [Keep] section ".entries"
+var Slot: fn(): int = Keep section ".slot"
+export Main(sys: &System): int {
+    _ = sys
+    return 0
+}
+`
+	if err := os.WriteFile(file, []byte(program), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []types.Target{types.Aarch64Macos, types.X86_64Macos} {
+		for _, profile := range []types.Profile{types.Dev, types.Release} {
+			t.Run(target.Name+"/"+profile.String(), func(t *testing.T) {
+				exe := buildProgram(t, dir, target, profile, t.TempDir())
+				f, err := macho.Open(exe)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				for name, segment := range map[string]string{".callback": "__TEXT", ".entries": "__DATA", ".slot": "__DATA"} {
+					s := f.Section(name)
+					if s == nil || s.Seg != segment || s.Size == 0 {
+						t.Errorf("want nonempty %s,%s, got %v", segment, name, s)
+					}
+				}
+			})
+		}
+	}
+}

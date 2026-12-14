@@ -6,9 +6,10 @@ Every user-visible change to Mk, newest first. The format follows [Keep a Change
 
 ## 0.13.0 (2026-12-14)
 
+- Bare `section` names now link on macOS. Mk supplies the Mach-O segment and diagnoses names too long for the object format.
 - Stop a long SQLite statement from another task with `Db.Interrupt()`, or set a time or instruction limit before stepping. An interrupted statement now reports `Interrupted`. Handle `Canceled` separately for scope cancellation. A pooled connection drops its limits on release. Set `WalOptions.cache_size_kib` to budget the page cache per connection. [Stopping a long statement](doc/std/sqlite.md#stopping-a-long-statement)
 - Batch WebSocket writes with `Conn.SendMany`. To broadcast the same message, frame it once with `FrameServer` and call `SendFramed` on each connection. Use `HeldBytes()` to account for queued memory and `PayloadLen()` to count payload bytes. [Shared frames](doc/std/websocket.md#batches-and-shared-frames)
-- Find the running executable with `std.proc.Executable` on Windows and Linux. Passing an empty first argument to `Spawn` or `Run` now starts that executable. Tasks can write a line to `proc.Stdout` or `proc.Stderr` with just an `Io`. [Standard streams](doc/std/proc.md#this-programs-standard-streams)
+- Find the running executable with `std.proc.Executable` on Windows and Linux. Passing an empty first argument to `Spawn` or `Run` now starts that executable. Tasks can write a line to `proc.StdStream.Stdout` or `proc.StdStream.Stderr` with just an `Io`. [Standard streams](doc/std/proc.md#this-programs-standard-streams)
 - The Zstandard encoder sizes its scratch space to the input, uses a faster match search at levels 1–3 and selects a sequence encoding per block. Compressed output can change.
 - HTTP clients skip unused connection slots. Servers can request a TCP receive buffer size with `ServerOptions.socket_recv_buf_bytes`. The scheduler spends less time spinning between bursts of work.
 - `Arena.BytesUninit` allocates a buffer for code that overwrites its contents. Initialize all bytes before exposing them. `Arena.Slice[u8]` still zeroes the buffer.
